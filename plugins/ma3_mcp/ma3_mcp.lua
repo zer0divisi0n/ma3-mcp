@@ -8,6 +8,7 @@
 --            GET  http://127.0.0.1:8765/tools.json  (tools/list-Ergebnis)
 --            GET  http://127.0.0.1:8765/coverage    (CRUD-Abdeckung je Bereich, auch /coverage.json)
 --   Stopp:   POST http://127.0.0.1:8765/stop
+--   Reload:  POST http://127.0.0.1:8765/reload   (Header X-MA3-MCP-Admin: Inhalt von reload.token; siehe Hot-Reload)
 --
 -- Aufbau und Muster nach MAs eigenem Lua-Webserver
 --   gma3_2.5.0/shared/resource/lib_plugins/requirements/gma3_webserver.lua
@@ -29,6 +30,7 @@ local pluginName    = select(1, ...)
 local componentName = select(2, ...)
 local signalTable   = select(3, ...)
 local myHandle      = select(4, ...)
+local loadedFromFile = select(5, ...) == "ma3_mcp_reload"   -- true, wenn dieser Code per Hot-Reload aus der Datei kam
 
 -- ================================================================ Konfiguration
 
@@ -38,7 +40,7 @@ local CLIENT_TIMEOUT  = 1.0           -- Sekunden je Lesevorgang eines Clients
 local MAX_BODY        = 1024 * 1024
 local SERVER_NAME     = "grandma3-mcp"
 local SERVER_TITLE    = "grandMA3 MCP Server"
-local SERVER_VERSION  = "0.3.0"
+local SERVER_VERSION  = "0.4.0"
 local LATEST_PROTOCOL = "2025-11-25"
 local SUPPORTED_PROTOCOLS = { ["2025-11-25"] = true, ["2025-06-18"] = true, ["2025-03-26"] = true }
 
@@ -1308,6 +1310,880 @@ registerTool({
 	end,
 })
 
+-- ================================================================ Weitere Lese-Tools (0.4.0)
+-- Grundsatz: nur lesen. Kein Cmd(), keine Selection-/Programmer-Aenderung, keine Set()-Aufrufe.
+-- Eigenschaftsnamen und Baumorte am 14.12.2026 per ma3_get_object (all_properties) in 2.5.0.3 geprueft.
+
+-- Eigenschaften, die fuer Menschen/LLMs nichts aussagen (Speicher, Interna)
+local NOISE_PROPS = { MEMORYFOOTPRINT = true, INDEX = true, STRUCTURELOCKED = true, IGNORENETWORK = true,
+	COUNT = true, ACTION = true, GUID = true, DEPENDENCYEXPORT = true, PRIMARYASSIGNMENTCHANGED = true,
+	TOTALPRIMARYASSIGNMENTCHANGED = true, OWNED = true, DEPENDENCIES = true, MEMORYTYPE = true,
+	PREVIEWCOPY = true, DIVEINTO = true, USERRIGHTS = false }
+
+-- Lua-Tabelle (z. B. von GetPresetData) begrenzt in JSON-faehige Form bringen
+local function tableToJson(v, depth, budget)
+	budget.n = budget.n + 1
+	local t = type(v)
+	if t == "nil" then return nil end
+	if t == "boolean" or t == "number" then return v end
+	if t == "string" then
+		if #v > 2000 then return v:sub(1, 2000) .. "..." end
+		return v
+	end
+	if t == "userdata" then
+		local n = hName(v)
+		local c = hClass(v)
+		if n or c then return (c and (c .. " ") or "") .. tostring(n or "") end
+		return tostring(v)
+	end
+	if t ~= "table" then return nil end
+	if depth <= 0 or budget.n > budget.max then return "<gekuerzt>" end
+	local n = #v
+	local count = 0
+	for _ in pairs(v) do count = count + 1 end
+	if n > 0 and count == n then
+		local a = arr()
+		for i = 1, n do
+			if budget.n > budget.max then a[#a + 1] = "<gekuerzt>" break end
+			a[#a + 1] = tableToJson(v[i], depth - 1, budget)
+		end
+		return a
+	end
+	local o = obj()
+	local keys = {}
+	for k in pairs(v) do keys[#keys + 1] = k end
+	table.sort(keys, function(a, b)
+		if type(a) == type(b) and (type(a) == "number" or type(a) == "string") then return a < b end
+		return tostring(a) < tostring(b)
+	end)
+	for _, k in ipairs(keys) do
+		if budget.n > budget.max then o["..."] = "<gekuerzt>" break end
+		local ks = tostring(k)
+		if not isSecretProperty(ks) then o[ks] = tableToJson(v[k], depth - 1, budget) end
+	end
+	return o
+end
+
+-- alle Eigenschaften eines Objekts kompakt (ohne Interna, leere Werte, Funktionen)
+-- opts.tables = true: Tabellen-Werte mit ausgeben (begrenzt)
+local function allProps(h, opts)
+	opts = opts or {}
+	local out = obj()
+	local pc = try(function() return h:PropertyCount() end)
+	if not pc then return out end
+	for i = 0, pc do
+		local pn = try(function() return h:PropertyName(i) end)
+		if pn and out[pn] == nil and not NOISE_PROPS[pn] then
+			if isSecretProperty(pn) then
+				out[pn] = "<verborgen>"
+			else
+				local v = hGet(h, pn)
+				local tv = type(v)
+				if tv == "table" then
+					if opts.tables then out[pn] = tableToJson(v, 4, { n = 0, max = 300 }) end
+				elseif tv == "userdata" then
+					out[pn] = tostring(v)
+				elseif v ~= nil and tv ~= "function" then
+					local s = tostring(v)
+					if s ~= "" and not s:find("^function:") and not s:find("^PropertyInvokeMeta")
+						and not (opts.skipCueTiming and s == "CueTiming" and pn:find("^PRESET%d+")) then
+						out[pn] = tonumber(s) or s
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function brief(h)
+	if type(h) ~= "userdata" then return nil end
+	return obj({ class = hClass(h), no = hNo(h), name = hName(h) and tostring(hName(h)) or nil, addr = hAddr(h) })
+end
+
+local function childList(h, max)
+	local list = arr()
+	local count = hCount(h)
+	local truncated = false
+	for i = 1, count do
+		local c = hPtr(h, i)
+		if c then
+			if #list >= max then truncated = true break end
+			list[#list + 1] = obj({ pos = i, class = hClass(c), no = hNo(c), name = hName(c) and tostring(hName(c)) or nil,
+				children = hCount(c) > 0 and hCount(c) or nil })
+		end
+	end
+	return list, truncated
+end
+
+-- Baum kompakt (Klasse, Name, No, Kinder) bis depth
+local function compactTree(h, depth, budget)
+	budget.n = budget.n + 1
+	local node = obj({ class = hClass(h), no = hNo(h), name = hName(h) and tostring(hName(h)) or nil })
+	if depth > 0 and hCount(h) > 0 then
+		local kids = arr()
+		for i = 1, hCount(h) do
+			if budget.n >= budget.max then node.truncated = true break end
+			local c = hPtr(h, i)
+			if c then kids[#kids + 1] = compactTree(c, depth - 1, budget) end
+		end
+		node.children = kids
+	elseif hCount(h) > 0 then
+		node.child_count = hCount(h)
+	end
+	return node
+end
+
+-- alle Fixtures aller Stages durchgehen; cb(f, stageName, parentLabel) gibt true zurueck = abbrechen
+local function forEachFixture(cb)
+	local stages = childByPath(try(ShowData), "LivePatch/Stages")
+	if not stages then return false end
+	local stop, visited = false, 0
+	local function walk(h, stageName, parent, depth)
+		for i = 1, hCount(h) do
+			if stop or visited > 50000 then return end
+			local f = hPtr(h, i)
+			if f and hClass(f) == "Fixture" then
+				visited = visited + 1
+				if cb(f, stageName, parent) then stop = true return end
+				if hCount(f) > 0 and depth < 8 then
+					local fid, cid = idOrNil(val(f, "FID")), idOrNil(val(f, "CID"))
+					walk(f, stageName, fid and ("FID " .. tostring(fid)) or (cid and ("CID " .. tostring(cid))) or hName(f), depth + 1)
+				end
+			end
+		end
+	end
+	for s = 1, hCount(stages) do
+		local st = hPtr(stages, s)
+		local fx = st and childByName(st, "Fixtures")
+		if fx then walk(fx, hName(st) and tostring(hName(st)) or ("Stage " .. s), nil, 0) end
+		if stop then break end
+	end
+	return true
+end
+
+local function findFixture(fid, cid, name)
+	local found, stage, parent
+	forEachFixture(function(f, st, par)
+		local ok = false
+		if fid ~= nil then ok = idOrNil(val(f, "FID")) == fid
+		elseif cid ~= nil then ok = tostring(idOrNil(val(f, "CID"))) == tostring(cid)
+		elseif name then ok = tostring(hName(f) or ""):lower() == tostring(name):lower() end
+		if ok then found, stage, parent = f, st, par return true end
+		return false
+	end)
+	return found, stage, parent
+end
+
+local function dmxValue(addr, uni, percent)
+	return try(GetDMXValue, addr, uni, percent and true or false)   -- lua_objectfree_getdmxvalue
+end
+
+-- DMX-Kanaele eines Fixtures aus seinem DMX-Mode, mit aktuellem Ausgangswert
+-- DMXChannel: COARSE/FINE/ULTRA = Offset (1-basiert) ab Startadresse, DMXBREAK, DEFAULTCHANNELFUNCTION
+local function fixtureChannels(f, withValues)
+	local mode = hGet(f, "Mode")
+	if type(mode) ~= "userdata" then return nil, "Mode nicht lesbar" end
+	local chans = childByName(mode, "DMXChannels")
+	if not chans then return arr(), nil end
+	local patch = val(f, "Patch")
+	local uni, base = nil, nil
+	if patch then
+		local u, a = patch:match("^(%d+)%.(%d+)$")
+		uni, base = tonumber(u), tonumber(a)
+	end
+	local list = arr()
+	for i = 1, hCount(chans) do
+		local c = hPtr(chans, i)
+		if c then
+			local coarse, fine = tonumber(val(c, "Coarse")), tonumber(val(c, "Fine"))
+			local logical = {}
+			for j = 1, hCount(c) do
+				local l = hPtr(c, j)
+				if l and hName(l) then logical[#logical + 1] = tostring(hName(l)) end
+			end
+			local e = obj({
+				name = hName(c) and tostring(hName(c)) or nil,
+				attribute = table.concat(logical, "/"),
+				coarse = coarse, fine = fine,
+				dmx_break = tonumber(val(c, "DMXBreak")),
+				default_function = val(c, "DefaultChannelFunction"),
+			})
+			if uni and base and coarse and (tonumber(val(c, "DMXBreak")) or 1) == 1 then
+				e.address = string.format("%d.%03d", uni, base + coarse - 1)
+				if withValues then
+					e.dmx = dmxValue(base + coarse - 1, uni, false)
+					if fine then e.dmx_fine = dmxValue(base + fine - 1, uni, false) end
+				end
+			end
+			list[#list + 1] = e
+		end
+	end
+	return list, nil
+end
+
+-- ---------------------------------------------------------------- ma3_get_dmx
+registerTool({
+	name = "ma3_get_dmx",
+	title = "DMX-Werte lesen",
+	description = "Liest aktuelle DMX-Ausgangswerte (nur lesend): entweder ein Universum (universe, optional from/to, "
+		.. "Standard nur Kanaele ungleich 0) oder die Kanaele eines Fixtures (fid) mit Kanalname, Attribut, Adresse "
+		.. "und Wert. Werte 0-255, mit percent=true 0-100. Universen ohne Ausgabe-Freigabe (onPC ohne Hardware: "
+		.. "Granted=No) liefern evtl. keine Werte.",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			universe = obj({ type = "integer", minimum = 1, maximum = 1024, description = "DMX-Universum 1-1024" }),
+			fid = obj({ type = "integer", minimum = 0, description = "Alternativ: Fixture-ID; liefert dessen Kanaele" }),
+			from = obj({ type = "integer", minimum = 1, maximum = 512, default = 1 }),
+			to = obj({ type = "integer", minimum = 1, maximum = 512, default = 512 }),
+			percent = obj({ type = "boolean", default = false, description = "Werte in Prozent statt 0-255" }),
+			only_nonzero = obj({ type = "boolean", default = true, description = "Nur Kanaele mit Wert > 0 (Universum-Modus)" }),
+		}),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = false, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "DMX", "R" } },
+	handler = function(args)
+		if args.fid then
+			local f = findFixture(args.fid)
+			if not f then return nil, "Fixture mit FID " .. args.fid .. " nicht gefunden." end
+			local chans, err = fixtureChannels(f, true)
+			if not chans then return nil, err end
+			if args.percent then
+				for _, c in ipairs(chans) do
+					if c.dmx then c.percent = math.floor(c.dmx / 255 * 1000 + 0.5) / 10 end
+				end
+			end
+			return obj({ fid = args.fid, name = hName(f) and tostring(hName(f)) or nil, patch = val(f, "Patch"), channels = chans })
+		end
+		if not args.universe then return nil, "universe oder fid angeben." end
+		local u = args.universe
+		local from, to = args.from or 1, args.to or 512
+		if from > to then return nil, "from ist groesser als to." end
+		local info = childByNo(childByPath(try(ShowData), "LivePatch/DmxUniverses"), u)
+		local tbl = try(GetDMXUniverse, u, args.percent and true or false)   -- lua_objectfree_getdmxuniverse
+		local onlyNz = args.only_nonzero ~= false
+		local values = obj()
+		local nonzero, source = 0, tbl and "GetDMXUniverse" or "GetDMXValue"
+		for a = from, to do
+			local v
+			if type(tbl) == "table" then v = tbl[a] else v = dmxValue(a, u, args.percent) end
+			if type(v) == "number" then
+				if v ~= 0 then nonzero = nonzero + 1 end
+				if v ~= 0 or not onlyNz then values[tostring(a)] = v end
+			end
+		end
+		return obj({
+			universe = u, from = from, to = to, unit = args.percent and "percent" or "dmx",
+			granted = info and val(info, "Granted") or nil, used_channels = info and tonumber(val(info, "Used")) or nil,
+			source = source, nonzero = nonzero, values = values,
+		})
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_get_fixture
+registerTool({
+	name = "ma3_get_fixture",
+	title = "Fixture lesen",
+	description = "Details eines Fixtures (nur lesend), gesucht per fid, cid oder name: ID-Typ, Fixture-Typ, Mode, "
+		.. "Patch, Stage, uebergeordnetes Fixture, alle Eigenschaften, Sub-Fixtures und die DMX-Kanaele des Modes mit "
+		.. "Attribut, Adresse und aktuellem DMX-Wert.",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			fid = obj({ type = "integer", minimum = 0, description = "Fixture-ID" }),
+			cid = obj({ type = "string", description = "Alternativ: Channel-ID, z. B. '1'" }),
+			name = obj({ type = "string", description = "Alternativ: exakter Fixture-Name (erster Treffer)" }),
+			include_channels = obj({ type = "boolean", default = true, description = "DMX-Kanaele mit Werten liefern" }),
+		}),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "Patch/Fixture", "R" }, { "DMX", "R" } },
+	handler = function(args)
+		if not (args.fid or args.cid or args.name) then return nil, "fid, cid oder name angeben." end
+		local f, stage, parent = findFixture(args.fid, args.cid, args.name)
+		if not f then return nil, "Fixture nicht gefunden." end
+		local subs = arr()
+		for i = 1, hCount(f) do
+			local c = hPtr(f, i)
+			if c and hClass(c) == "Fixture" then
+				if #subs >= 100 then break end
+				subs[#subs + 1] = obj({ fid = idOrNil(val(c, "FID")), cid = idOrNil(val(c, "CID")),
+					name = hName(c) and tostring(hName(c)) or nil, patch = val(c, "Patch") })
+			end
+		end
+		local result = obj({
+			fid = idOrNil(val(f, "FID")), cid = idOrNil(val(f, "CID")), id_type = val(f, "IDType"),
+			name = hName(f) and tostring(hName(f)) or nil, addr = hAddr(f),
+			fixture_type = val(f, "FixtureType"), mode = val(f, "Mode"), patch = val(f, "Patch"),
+			stage = stage, parent = parent, sub_fixtures = subs, properties = allProps(f),
+		})
+		if args.include_channels ~= false then
+			local chans, err = fixtureChannels(f, true)
+			result.channels = chans
+			result.channels_error = err
+		end
+		return result
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_get_fixture_type
+-- Handbuch: fixture_types, gdtf (DMX-Modes, Kanaele), attribute_definitions
+registerTool({
+	name = "ma3_get_fixture_type",
+	title = "Fixture-Typ lesen",
+	description = "Fixture-Typen und Attribute (nur lesend). Ohne 'type': Liste aller Typen der Show. Mit 'type' "
+		.. "(Nummer oder Name): DMX-Modes mit Footprint und Nutzung, fuer 'mode' (Nummer oder Name, Standard: erster) die "
+		.. "DMX-Kanaele mit Offsets und Attributen. Mit attributes=true stattdessen die Attribut-Definitionen der Show "
+		.. "(Name, Feature, Pretty-Name), begrenzt mit limit.",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			type = obj({ type = arr({ "integer", "string" }), description = "Fixture-Typ: Nummer oder Name" }),
+			mode = obj({ type = arr({ "integer", "string" }), description = "DMX-Mode: Nummer oder Name" }),
+			attributes = obj({ type = "boolean", default = false, description = "Attribut-Definitionen der Show liefern" }),
+			limit = obj({ type = "integer", minimum = 1, maximum = 1000, default = 200 }),
+		}),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "FixtureType", "R" } },
+	handler = function(args)
+		local lp = childByPath(try(ShowData), "LivePatch")
+		if not lp then return nil, "LivePatch nicht gefunden." end
+		local limit = args.limit or 200
+		if args.attributes then
+			local attrs = childByPath(lp, "AttributeDefinitions/Attributes")
+			if not attrs then return nil, "Attribut-Definitionen nicht gefunden." end
+			local list, truncated = arr(), false
+			for i = 1, hCount(attrs) do
+				local a = hPtr(attrs, i)
+				if a then
+					if #list >= limit then truncated = true break end
+					list[#list + 1] = obj({ no = i, name = hName(a) and tostring(hName(a)) or nil,
+						pretty = val(a, "Pretty"), feature = val(a, "Feature"), main_attribute = val(a, "MainAttribute"),
+						physical_unit = val(a, "PhysicalUnit") })
+				end
+			end
+			local fgs = childByPath(lp, "AttributeDefinitions/FeatureGroups")
+			local groups = arr()
+			if fgs then
+				for i = 1, hCount(fgs) do
+					local g = hPtr(fgs, i)
+					if g then
+						local feats = {}
+						for j = 1, hCount(g) do
+							local ft = hPtr(g, j)
+							if ft and hName(ft) then feats[#feats + 1] = tostring(hName(ft)) end
+						end
+						groups[#groups + 1] = obj({ name = hName(g) and tostring(hName(g)) or nil, features = arr(feats) })
+					end
+				end
+			end
+			return obj({ attribute_count = hCount(attrs), returned = #list, truncated = truncated, attributes = list,
+				feature_groups = groups })
+		end
+		local types = childByName(lp, "FixtureTypes")
+		if not types then return nil, "FixtureTypes nicht gefunden." end
+		if args.type == nil then
+			local list = arr()
+			for i = 1, hCount(types) do
+				local t = hPtr(types, i)
+				if t then
+					local modes = childByName(t, "DMXModes")
+					list[#list + 1] = obj({ no = hNo(t, i), name = hName(t) and tostring(hName(t)) or nil,
+						manufacturer = val(t, "Manufacturer"), modes = modes and hCount(modes) or 0 })
+				end
+			end
+			return obj({ fixture_types = list })
+		end
+		local t = childByRef(types, args.type)
+		if not t then return nil, "Fixture-Typ nicht gefunden: " .. tostring(args.type) end
+		local modesH = childByName(t, "DMXModes")
+		local modes = arr()
+		if modesH then
+			for i = 1, hCount(modesH) do
+				local m = hPtr(modesH, i)
+				if m then
+					modes[#modes + 1] = obj({ no = hNo(m, i), name = hName(m) and tostring(hName(m)) or nil,
+						footprint = tonumber(val(m, "TotalFootprint")), used = tonumber(val(m, "Used")),
+						channels = childByName(m, "DMXChannels") and hCount(childByName(m, "DMXChannels")) or 0 })
+				end
+			end
+		end
+		local mode = modesH and (args.mode ~= nil and childByRef(modesH, args.mode) or hPtr(modesH, 1)) or nil
+		local channels = arr()
+		local chans = mode and childByName(mode, "DMXChannels")
+		if chans then
+			for i = 1, hCount(chans) do
+				local c = hPtr(chans, i)
+				if c then
+					if #channels >= limit then break end
+					local logical = {}
+					for j = 1, hCount(c) do
+						local l = hPtr(c, j)
+						if l and hName(l) then logical[#logical + 1] = tostring(hName(l)) end
+					end
+					channels[#channels + 1] = obj({ name = hName(c) and tostring(hName(c)) or nil,
+						attribute = table.concat(logical, "/"), coarse = tonumber(val(c, "Coarse")),
+						fine = tonumber(val(c, "Fine")), ultra = idOrNil(val(c, "Ultra")),
+						dmx_break = tonumber(val(c, "DMXBreak")), default = val(c, "Default"),
+						default_function = val(c, "DefaultChannelFunction") })
+				end
+			end
+		end
+		return obj({
+			no = hNo(t), name = hName(t) and tostring(hName(t)) or nil, properties = allProps(t),
+			modes = modes, mode = mode and (hName(mode) and tostring(hName(mode))) or nil, channels = channels,
+		})
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_programmer
+-- Handbuch: lua_objectfree_selection, selectioncount, selectionfirst, selectionnext, getsubfixture,
+-- programmer, programmerpart. Programmer-WERTE je Attribut bietet die Lua-API 2.5 nicht direkt an
+-- (kein dokumentiertes GetProgrammerValue); geliefert werden Selection, Programmer-Objekte und ihre Eigenschaften.
+registerTool({
+	name = "ma3_programmer",
+	title = "Programmer & Selection",
+	description = "Zeigt die aktuelle Fixture-Auswahl (Selection) mit FID/CID, Name und Grid-Position sowie die "
+		.. "Eigenschaften von Selection (u. a. MAtricks-Einstellungen), Programmer und aktuellem Programmer-Part "
+		.. "(nur lesend, aendert nichts). Einzelne Programmer-Werte je Attribut sind ueber die Lua-API nicht lesbar.",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			limit = obj({ type = "integer", minimum = 1, maximum = 2000, default = 200, description = "Maximale Zahl ausgewaehlter Fixtures" }),
+			include_properties = obj({ type = "boolean", default = true, description = "Eigenschaften von Selection/Programmer liefern" }),
+		}),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = false, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "Programmer", "R" }, { "MAtricks", "R" } },
+	handler = function(args)
+		local limit = args.limit or 200
+		local count = try(SelectionCount) or 0
+		local list, truncated = arr(), false
+		local okFirst, idx, x, y, z = pcall(SelectionFirst)
+		local seen = {}
+		while okFirst and idx ~= nil and not seen[idx] do
+			if #list >= limit then truncated = true break end
+			seen[idx] = true
+			local f = try(GetSubfixture, idx)
+			list[#list + 1] = obj({ index = idx, x = x, y = y, z = z,
+				fid = f and idOrNil(val(f, "FID")) or nil, cid = f and idOrNil(val(f, "CID")) or nil,
+				name = f and hName(f) and tostring(hName(f)) or nil })
+			okFirst, idx, x, y, z = pcall(SelectionNext, idx)
+		end
+		local result = obj({ selection_count = count, returned = #list, truncated = truncated, selection = list })
+		local prog, part, sel = try(Programmer), try(ProgrammerPart), try(Selection)
+		result.programmer = brief(prog)
+		result.programmer_part = brief(part)
+		if args.include_properties ~= false then
+			if sel then result.selection_properties = allProps(sel) end
+			if prog then result.programmer_properties = allProps(prog) end
+			if part then result.programmer_part_properties = allProps(part) end
+		end
+		if prog then result.programmer_children = (childList(prog, 50)) end
+		return result
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_get_pool_item
+-- Ein Tool fuer Details eines Pool-Eintrags; je nach Klasse mit Inhalt:
+--   Preset    GetPresetData() (lua_objectfree_getpresetdata), begrenzt
+--   Group     Eigenschaft SelectionData (Tabelle der enthaltenen Fixtures)
+--   Macro     Zeilen mit Command, Wait, Enabled (macro_edit)
+--   Plugin    Komponenten (Name, Datei), kein Code
+--   sonst     kompakter Unterbaum (Timecode-Tracks, Layout-Elemente, View-Inhalte ...)
+registerTool({
+	name = "ma3_get_pool_item",
+	title = "Pool-Eintrag lesen",
+	description = "Details eines einzelnen Pool-Eintrags (nur lesend): alle Eigenschaften und, je nach Art, der Inhalt: "
+		.. "Preset -> gespeicherte Werte (GetPresetData), Group -> enthaltene Fixtures (SelectionData), Macro -> Zeilen "
+		.. "mit Command/Wait, Plugin -> Komponenten, sonst ein kompakter Unterbaum (z. B. Timecode-Tracks und -Events, "
+		.. "Layout-Elemente, World/Filter/View-Inhalt). Pools wie bei ma3_list_pool, z. B. pool='Macros', item=5001 oder "
+		.. "pool='Presets/4', item='Red'. Fuer Sequenzen besser ma3_get_sequence / ma3_get_cue.",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			pool = obj({ type = "string", description = "Pool, z. B. 'Groups', 'Macros', 'Presets/4', 'Timecodes', 'Layouts'" }),
+			item = obj({ type = arr({ "integer", "string" }), description = "Nummer oder Name des Eintrags" }),
+			depth = obj({ type = "integer", minimum = 0, maximum = 4, default = 2, description = "Tiefe des Unterbaums" }),
+			max_nodes = obj({ type = "integer", minimum = 10, maximum = 2000, default = 300, description = "Obergrenze Knoten/Werte" }),
+		}),
+		required = arr({ "pool", "item" }),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = {
+		{ "Preset", "R" }, { "Group", "R" }, { "Macro", "R" }, { "Plugin", "R" }, { "Timecode", "R" }, { "Timer", "R" },
+		{ "World/Filter", "R" }, { "MAtricks", "R" }, { "View/Layout", "R" }, { "Appearance", "R" }, { "User", "R" },
+	},
+	handler = function(args)
+		local pool, label = resolvePool(args.pool)
+		if not pool then return nil, label end
+		local h = childByRef(pool, args.item)
+		if not h then return nil, "Eintrag nicht gefunden: " .. tostring(args.item) .. " in " .. tostring(label) end
+		local maxNodes = args.max_nodes or 300
+		local cls = hClass(h)
+		local result = obj({ pool = label, no = hNo(h), name = hName(h) and tostring(hName(h)) or nil, class = cls,
+			addr = hAddr(h), properties = allProps(h) })
+		if cls == "Preset" then
+			local data = try(GetPresetData, h, false, false)
+			if data == nil then data = try(GetPresetData, h) end
+			result.preset_data = data ~= nil and tableToJson(data, 6, { n = 0, max = maxNodes }) or nil
+			if data == nil then result.preset_data_error = "GetPresetData lieferte nichts" end
+		elseif cls == "Group" then
+			local sd = hGet(h, "SelectionData")
+			result.selection_data = type(sd) == "table" and tableToJson(sd, 5, { n = 0, max = maxNodes }) or nil
+		elseif cls == "Macro" then
+			local lines = arr()
+			for i = 1, hCount(h) do
+				local l = hPtr(h, i)
+				if l then
+					if #lines >= maxNodes then result.truncated = true break end
+					lines[#lines + 1] = obj({ no = hNo(l, i), name = hName(l) and tostring(hName(l)) or nil,
+						command = val(l, "Command"), wait = val(l, "Wait"), enabled = bval(l, "Enabled"), note = val(l, "Note") })
+				end
+			end
+			result.lines = lines
+		elseif cls == "Plugin" then
+			local comps = arr()
+			for i = 1, hCount(h) do
+				local c = hPtr(h, i)
+				if c then comps[#comps + 1] = obj({ name = hName(c) and tostring(hName(c)) or nil, class = hClass(c),
+					file = val(c, "FileName"), installed = val(c, "Installed") }) end
+			end
+			result.components = comps
+		elseif hCount(h) > 0 then
+			result.tree = compactTree(h, args.depth or 2, { n = 0, max = maxNodes }).children
+		end
+		return result
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_get_cue
+-- Handbuch: cue_timing, cue_playback, cue_recipe. Cue-Inhalt steht in Recipes (Kinder der Parts),
+-- z. B. "[1 'tubes'/11 'At Full']" = Gruppe 1 mit Preset/Wert.
+registerTool({
+	name = "ma3_get_cue",
+	title = "Cue lesen",
+	description = "Details einer Cue (nur lesend): alle Eigenschaften der Cue und jedes Parts (Zeiten, Trigger, MIB, "
+		.. "Command ...) und der Inhalt als Recipe-Zeilen (Selection/Gruppe und Werte/Presets). sequence = Nummer oder Name, "
+		.. "cue = Cue-Nummer (z. B. 1 oder 2.5).",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			sequence = obj({ type = arr({ "integer", "string" }), description = "Sequenz-Nummer oder -Name" }),
+			cue = obj({ type = "number", description = "Cue-Nummer, z. B. 1 oder 2.5" }),
+		}),
+		required = arr({ "sequence", "cue" }),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "Cue", "R" } },
+	handler = function(args)
+		local seq, err = findSequence(args.sequence)
+		if not seq then return nil, err end
+		local want = math.floor(args.cue * 1000 + 0.5)
+		local cue
+		for i = 1, hCount(seq) do
+			local c = hPtr(seq, i)
+			if c and hClass(c) == "Cue" and tonumber(hGet(c, "No")) == want then cue = c break end
+		end
+		if not cue then return nil, "Cue " .. tostring(args.cue) .. " gibt es in Sequenz " .. tostring(hName(seq)) .. " nicht." end
+		local parts = arr()
+		for j = 1, hCount(cue) do
+			local p = hPtr(cue, j)
+			if p and hClass(p) == "Part" then
+				local recipes = arr()
+				for k = 1, hCount(p) do
+					local r = hPtr(p, k)
+					if r then
+						if #recipes >= 100 then break end
+						recipes[#recipes + 1] = obj({ class = hClass(r), name = hName(r) and tostring(hName(r)) or nil,
+							properties = allProps(r) })
+					end
+				end
+				parts[#parts + 1] = obj({ name = hName(p) and tostring(hName(p)) or nil,
+					properties = allProps(p, { skipCueTiming = true }), recipes = recipes })
+			end
+		end
+		return obj({ sequence = brief(seq), number = cueNumber(cue), name = hName(cue) and tostring(hName(cue)) or nil,
+			addr = hAddr(cue), properties = allProps(cue), parts = parts })
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_get_executor
+-- Handbuch: executor, executor_assign, executor_configurations, lua_object_getfadertext
+local FADER_TOKENS = { "FaderMaster", "FaderX", "FaderXA", "FaderXB", "FaderTemp", "FaderRate", "FaderSpeed", "FaderTime" }
+
+registerTool({
+	name = "ma3_get_executor",
+	title = "Executor lesen",
+	description = "Details eines Executors (nur lesend): alle Eigenschaften (Fader-/Tasten-/Encoder-Funktion, "
+		.. "Konfiguration, Breite ...), zugewiesenes Objekt, ob es laeuft, aktuelle Cue und die Werte aller Fader "
+		.. "(Master, X, Temp, Rate, Speed, Time). exec = Executor-Nummer wie 101 oder 201, page Standard = aktuelle Page. "
+		.. "Ohne exec: Liste aller Pages mit Anzahl belegter Executors.",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			exec = obj({ type = "integer", minimum = 1, description = "Executor-Nummer, z. B. 201" }),
+			page = obj({ type = "integer", minimum = 1, description = "Page-Nummer (Standard: aktuelle Page)" }),
+		}),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = false, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "Executor", "R" }, { "Playback", "R" } },
+	handler = function(args)
+		local pages = childByName(try(DataPool), "Pages")
+		if not args.exec then
+			local list = arr()
+			local cur = try(CurrentExecPage)
+			for i = 1, hCount(pages) do
+				local p = hPtr(pages, i)
+				if p then
+					local n = 0
+					for j = 1, hCount(p) do
+						local e = hPtr(p, j)
+						if e and type(hGet(e, "Object")) == "userdata" then n = n + 1 end
+					end
+					list[#list + 1] = obj({ no = hNo(p, i), name = hName(p) and tostring(hName(p)) or nil,
+						assigned = n, current = (cur ~= nil and hAddr(cur) == hAddr(p)) or nil })
+				end
+			end
+			return obj({ pages = list })
+		end
+		local page = args.page and childByNo(pages, args.page) or try(CurrentExecPage)
+		if not page then return nil, "Page nicht gefunden." end
+		local e = childByNo(page, args.exec)
+		if not e then return nil, "Executor " .. args.exec .. " ist auf Page " .. tostring(hNo(page)) .. " nicht belegt." end
+		local o = hGet(e, "Object")
+		local result = obj({ page = brief(page), no = hNo(e), name = hName(e) and tostring(hName(e)) or nil,
+			properties = allProps(e) })
+		if type(o) == "userdata" then
+			result.object = brief(o)
+			result.active = hActive(o)
+			if hClass(o) == "Sequence" then result.current_cue = cueRef(hGet(o, "CurrentCue")) end
+			local faders = obj()
+			for _, tk in ipairs(FADER_TOKENS) do
+				faders[tk] = try(function() return o:GetFaderText({ token = tk }) end)
+			end
+			result.faders = faders
+		end
+		return result
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_system_state
+-- Handbuch: users_and_profiles_configuration, masters (Grand/Speed/Playback/Timing), dmx_universes,
+-- network/session (MAnetSocket), timecode (TC-Slots), command_line.
+local SYS_SECTIONS = { "overview", "users", "masters", "dmx_universes", "network", "timecode_slots", "cmdlines" }
+
+registerTool({
+	name = "ma3_system_state",
+	title = "System- und Show-Zustand",
+	description = "Zustand von System und Show (nur lesend), gewaehlt mit section: overview (Version, Show, User, "
+		.. "aktuelle Page, selektierte Sequenz, Grand Master, Anzahl Fixtures/Attribute, Session-Status), users (User mit "
+		.. "Rechten und Profilen, nie Passwoerter), masters (Grand-, Speed-, Playback-, Timing-Master mit Werten), "
+		.. "dmx_universes (benutzte/freigegebene Universen), network (MAnet-Session, Host, IP, Sessions), "
+		.. "timecode_slots, cmdlines (Befehlszeilen mit User/Profil).",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			section = obj({ type = "string", enum = arr(SYS_SECTIONS), default = "overview" }),
+		}),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = false, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "System", "R" }, { "Showfile", "R" }, { "User", "R" }, { "Masters", "R" }, { "Network", "R" },
+		{ "DMX", "R" }, { "Timecode", "R" } },
+	handler = function(args)
+		local section = args.section or "overview"
+		local sd, root = try(ShowData), try(Root)
+		if section == "overview" then
+			local net = childByName(root, "MAnetSocket")
+			local grand = childByPath(sd, "Masters/Grand/Master")
+			local sel = try(SelectedSequence)
+			local user, profile = try(CurrentUser), try(CurrentProfile)
+			return obj({
+				version = try(Version), host_type = try(HostType), host_os = try(HostOS),
+				showfile = net and val(net, "ShowFile") or nil, showfile_status = try(GetShowFileStatus),
+				unsaved_changes = try(NeedShowSave),
+				user = user and hName(user) or nil, user_profile = profile and hName(profile) or nil,
+				current_page = brief(try(CurrentExecPage)), selected_sequence = brief(sel),
+				selected_sequence_cue = sel and cueRef(hGet(sel, "CurrentCue")) or nil,
+				grand_master = grand and tonumber(val(grand, "NormedValue")) or nil,
+				fixtures = try(GetSubfixtureCount), attributes = try(GetAttributeCount),
+				selection_count = try(SelectionCount),
+				session = net and obj({ status = val(net, "Status"), session = val(net, "Session"),
+					hostname = val(net, "Hostname"), ip = val(net, "PrimaryIP") }) or nil,
+			})
+		elseif section == "users" then
+			local users, profiles = arr(), arr()
+			local uh = childByName(sd, "Users")
+			for i = 1, hCount(uh) do
+				local u = hPtr(uh, i)
+				if u then users[#users + 1] = obj({ no = hNo(u, i), name = hName(u) and tostring(hName(u)) or nil,
+					rights = val(u, "Rights"), profile = val(u, "Profile"), note = val(u, "Note") }) end
+			end
+			local ph = childByName(sd, "UserProfiles")
+			for i = 1, hCount(ph) do
+				local p = hPtr(ph, i)
+				if p then profiles[#profiles + 1] = obj({ no = hNo(p, i), name = hName(p) and tostring(hName(p)) or nil }) end
+			end
+			local cu = try(CurrentUser)
+			return obj({ current_user = cu and hName(cu) or nil, users = users, profiles = profiles })
+		elseif section == "masters" then
+			local masters = obj()
+			local mh = childByName(sd, "Masters")
+			for i = 1, hCount(mh) do
+				local pool = hPtr(mh, i)
+				if pool then
+					local list = arr()
+					for j = 1, hCount(pool) do
+						local m = hPtr(pool, j)
+						if m then list[#list + 1] = obj({ no = hNo(m, j), name = hName(m) and tostring(hName(m)) or nil,
+							value = tonumber(val(m, "NormedValue")), fader_enabled = bval(m, "FaderEnabled") }) end
+					end
+					masters[tostring(hName(pool) or i)] = list
+				end
+			end
+			return obj({ masters = masters })
+		elseif section == "dmx_universes" then
+			local uh = childByPath(sd, "LivePatch/DmxUniverses")
+			local list = arr()
+			for i = 1, hCount(uh) do
+				local u = hPtr(uh, i)
+				if u then
+					local used = tonumber(val(u, "Used")) or 0
+					local granted = val(u, "Granted")
+					if used > 0 or (granted and granted ~= "No") then
+						list[#list + 1] = obj({ no = hNo(u, i), name = hName(u) and tostring(hName(u)) or nil,
+							used = used, granted = granted, port_out = bval(u, "PortOut"), request = val(u, "Request"),
+							merge_mode = val(u, "MergeMode") })
+					end
+				end
+			end
+			return obj({ universes = list, note = "nur Universen mit gepatchten Kanaelen oder Ausgabe-Freigabe" })
+		elseif section == "network" then
+			local net = childByName(root, "MAnetSocket")
+			if not net then return nil, "MAnetSocket nicht gefunden." end
+			local sessions = childByName(net, "Sessions")
+			return obj({ properties = allProps(net),
+				sessions = sessions and compactTree(sessions, 2, { n = 0, max = 200 }).children or nil })
+		elseif section == "timecode_slots" then
+			local th = childByName(root, "TimecodeSlots")
+			local list = arr()
+			for i = 1, hCount(th) do
+				local t = hPtr(th, i)
+				if t then
+					local p = allProps(t)
+					p.no = hNo(t, i)
+					list[#list + 1] = p
+				end
+			end
+			return obj({ slots = list })
+		elseif section == "cmdlines" then
+			local ch = childByPath(root, "Temp/Cmdlines")
+			local list = arr()
+			for i = 1, hCount(ch) do
+				local c = hPtr(ch, i)
+				if c then list[#list + 1] = obj({ no = hNo(c, i), name = hName(c) and tostring(hName(c)) or nil,
+					user = val(c, "User"), profile = val(c, "Profile") }) end
+			end
+			return obj({ cmdlines = list })
+		end
+		return nil, "Unbekannte section."
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_search
+registerTool({
+	name = "ma3_search",
+	title = "Suchen",
+	description = "Sucht Objekte nach Name (und Notiz) ueber alle Pools aus ma3_list_pool, alle Preset-Pools und "
+		.. "optional den Patch (nur lesend). Gross/Klein egal, Teilstring. Liefert Pool, Nummer, Name, Klasse. "
+		.. "Mit pools die Suche einschraenken, z. B. ['Sequences','Macros','Presets','Fixtures'].",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			query = obj({ type = "string", description = "Suchtext" }),
+			pools = obj({ type = "array", items = obj({ type = "string" }),
+				description = "Optional: nur diese Pools; 'Presets' = alle Preset-Pools, 'Fixtures' = Patch" }),
+			limit = obj({ type = "integer", minimum = 1, maximum = 500, default = 50 }),
+		}),
+		required = arr({ "query" }),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "Search", "R" } },
+	handler = function(args)
+		local q = trim(args.query or ""):lower()
+		if q == "" then return nil, "Leerer Suchtext." end
+		local limit = args.limit or 50
+		local want = nil
+		if type(args.pools) == "table" and #args.pools > 0 then
+			want = {}
+			for _, p in ipairs(args.pools) do want[tostring(p):lower()] = true end
+		end
+		local hits, truncated = arr(), false
+		local function scan(h, label)
+			for i = 1, hCount(h) do
+				local c = hPtr(h, i)
+				if c then
+					local nm = tostring(hName(c) or "")
+					local note = val(c, "Note") or ""
+					if nm:lower():find(q, 1, true) or note:lower():find(q, 1, true) then
+						if #hits >= limit then truncated = true return true end
+						hits[#hits + 1] = obj({ pool = label, no = hNo(c, i), name = nm, class = hClass(c),
+							note = note ~= "" and note or nil })
+					end
+				end
+			end
+			return false
+		end
+		for _, d in ipairs(POOL_DEFS) do
+			if not want or want[d.key:lower()] then
+				if d.key ~= "PresetPools" then
+					local h = resolvePool(d.key)
+					if h and scan(h, d.key) then break end
+				end
+			end
+		end
+		if not truncated and (not want or want["presets"]) then
+			local pools = childByName(try(DataPool), "PresetPools")
+			for i = 1, hCount(pools) do
+				local p = hPtr(pools, i)
+				if p and scan(p, "Presets/" .. tostring(hNo(p, i))) then break end
+			end
+		end
+		if not truncated and (not want or want["fixtures"]) then
+			forEachFixture(function(f)
+				local nm = tostring(hName(f) or "")
+				if nm:lower():find(q, 1, true) then
+					if #hits >= limit then truncated = true return true end
+					hits[#hits + 1] = obj({ pool = "Fixtures", fid = idOrNil(val(f, "FID")), cid = idOrNil(val(f, "CID")),
+						name = nm, class = "Fixture", patch = val(f, "Patch") })
+				end
+				return false
+			end)
+		end
+		return obj({ query = args.query, returned = #hits, truncated = truncated, hits = hits })
+	end,
+})
+
 local function toolDescription(t)
 	return t.description .. " Mindest-Rechtestufe: " .. (t.levelText or levelName(t.minLevel or ADMIN)) .. "."
 end
@@ -1350,7 +2226,10 @@ local AREAS = {
 	{ id = "Plugin",        label = "Plugins",                      cmd = "CUD", tree = true, lvl = "Admin" },
 	{ id = "User",          label = "User & Profile",               cmd = "CUD", tree = true, lvl = "Admin" },
 	{ id = "Showfile",      label = "Showfile",                     cmd = "CU",  tree = false, lvl = "Admin" },
+	{ id = "Masters",       label = "Master (Grand, Speed, Rate)",  cmd = "U",   tree = true, lvl = "Playback" },
+	{ id = "Network",       label = "Netzwerk & Session",           cmd = "U",   tree = true, lvl = "Admin" },
 	{ id = "System",        label = "System (Version, Host)",       cmd = "",    tree = true },
+	{ id = "Search",        label = "Suche ueber Pools & Patch",    cmd = "",    tree = false },
 	{ id = "Rights",        label = "MCP-Rechte & Befehlspruefung", cmd = "",    tree = false },
 }
 local OPS = { "C", "R", "U", "D" }
@@ -1829,9 +2708,76 @@ local function overviewHtml()
 	return html
 end
 
+-- ================================================================ Hot-Reload
+-- Damit Updates keinen erneuten Import in grandMA3 brauchen, laedt das Plugin seinen Code aus der Datei
+-- im Plugin-Ordner nach:
+--   * beim Start: Der importierte Code (in der Show gespeichert) laedt zuerst ma3_mcp.lua aus dem
+--     Plugin-Ordner und startet diese Version; klappt das nicht, laeuft der importierte Code selbst.
+--   * im Betrieb: POST /reload laedt die Datei neu und startet den Server mit dem neuen Code.
+--     Nur mit Header X-MA3-MCP-Admin = Token aus der Datei reload.token neben dem Plugin, die bei jedem Start
+--     neu geschrieben wird (nur fuer Programme auf diesem PC lesbar). Kein MCP-Tool: die KI kann das nicht ausloesen.
+--     Laesst sich der neue Code nicht laden, laeuft der alte weiter und /reload meldet den Fehler.
+-- Pfad: GetPath(Enums.PathType.UserPlugins) bzw. GetPath("plugins") (lua_objectfree_getpath), sonst
+-- %ProgramData%/MALightingTechnology/gma3_library/datapools/plugins.
+local PLUGIN_SUBDIR, PLUGIN_FILE, TOKEN_FILE = "ma3_mcp", "ma3_mcp.lua", "reload.token"
+
+local function fileExists(path)
+	local f = io and io.open and io.open(path, "rb")
+	if f then f:close() return true end
+	return false
+end
+
+local function pluginDir()
+	local cands = {}
+	local p1 = try(function() return GetPath(Enums.PathType.UserPlugins) end)
+	if p1 then cands[#cands + 1] = p1 end
+	local p2 = try(GetPath, "plugins")
+	if p2 then cands[#cands + 1] = p2 end
+	local pd = os.getenv and os.getenv("ProgramData")
+	if pd then cands[#cands + 1] = pd .. "/MALightingTechnology/gma3_library/datapools/plugins" end
+	for _, base in ipairs(cands) do
+		local dir = tostring(base):gsub("[/\\]+$", "") .. "/" .. PLUGIN_SUBDIR
+		if fileExists(dir .. "/" .. PLUGIN_FILE) then return dir end
+	end
+	return nil
+end
+
+-- laedt ma3_mcp.lua aus dem Plugin-Ordner; gibt (Main, Pfad) oder (nil, Fehler) zurueck
+local function loadPluginFile()
+	local dir = pluginDir()
+	if not dir then return nil, "Plugin-Datei nicht gefunden" end
+	local path = dir .. "/" .. PLUGIN_FILE
+	local f, ferr = io.open(path, "rb")
+	if not f then return nil, "Datei nicht lesbar: " .. tostring(ferr) end
+	local code = f:read("a")
+	f:close()
+	local chunk, lerr = load(code, "@" .. path, "t")
+	if not chunk then return nil, "Syntaxfehler: " .. tostring(lerr) end
+	local ok, newMain = pcall(chunk, pluginName, componentName, signalTable, myHandle, "ma3_mcp_reload")
+	if not ok then return nil, "Fehler beim Laden: " .. tostring(newMain) end
+	if type(newMain) ~= "function" then return nil, "Datei liefert keine Main-Funktion" end
+	return newMain, path
+end
+
+local reloadToken = nil
+local function writeToken()
+	local dir = pluginDir()
+	if not dir then return end
+	local t = {}
+	for i = 1, 40 do t[i] = string.format("%x", math.random(0, 15)) end
+	local tok = table.concat(t)
+	local f = io.open(dir .. "/" .. TOKEN_FILE, "wb")
+	if f then
+		f:write(tok)
+		f:close()
+		reloadToken = tok
+	end
+end
+
 -- ================================================================ Request-Routing
 
 local stopRequested = false
+local pendingMain = nil
 
 local function handleHttp(client, req)
 	if not originAllowed(req.headers["origin"]) then
@@ -1871,6 +2817,19 @@ local function handleHttp(client, req)
 		return send(client, 200, "text/html; charset=utf-8", coverageHtml())
 	elseif req.path == "/coverage.json" and req.method == "GET" then
 		return sendJson(client, 200, coverageJson())
+	elseif req.path == "/reload" and req.method == "POST" then
+		if not reloadToken or req.headers["x-ma3-mcp-admin"] ~= reloadToken then
+			return sendJson(client, 403, obj({ ok = false, error = "Token fehlt oder falsch (Header X-MA3-MCP-Admin, Datei reload.token)" }))
+		end
+		local newMain, info = loadPluginFile()
+		if not newMain then
+			log("Reload fehlgeschlagen: %s", tostring(info))
+			return sendJson(client, 500, obj({ ok = false, error = info, running_version = SERVER_VERSION }))
+		end
+		pendingMain = newMain
+		stopRequested = true
+		log("Reload: neuer Code aus %s", tostring(info))
+		return sendJson(client, 200, obj({ ok = true, reloading = true, old_version = SERVER_VERSION, file = info }))
 	elseif req.path == "/stop" and req.method == "POST" then
 		stopRequested = true
 		return sendJson(client, 200, obj({ ok = true, stopping = true }))
@@ -1897,6 +2856,16 @@ local function Main(displayHandle, argument)
 		return
 	end
 
+	-- importierter Code: zuerst die aktuelle Datei aus dem Plugin-Ordner starten (siehe Hot-Reload)
+	if not loadedFromFile then
+		local fileMain, info = loadPluginFile()
+		if fileMain then
+			log("Starte Code aus %s", tostring(info))
+			return fileMain(displayHandle, argument)
+		end
+		log("Datei nicht geladen (%s), starte importierten Code %s", tostring(info), SERVER_VERSION)
+	end
+
 	local okSock, socket = pcall(require, "socket")
 	if not okSock or type(socket) ~= "table" then
 		log("LuaSocket nicht ladbar: %s", tostring(socket))
@@ -1915,6 +2884,8 @@ local function Main(displayHandle, argument)
 	server:settimeout(0)
 	MA3_MCP_RUNNING = true
 	stopRequested = false
+	pendingMain = nil
+	pcall(writeToken)
 	local served = 0
 	log("MCP-Server %s laeuft: http://%s:%d/mcp  (Uebersicht: http://%s:%d/)", SERVER_VERSION, HOST, PORT, HOST, PORT)
 
@@ -1944,6 +2915,12 @@ local function Main(displayHandle, argument)
 	if not okLoop then log("Server-Schleife abgebrochen: %s", tostring(loopErr)) end
 	MA3_MCP_RUNNING = false
 	closeServer()
+	if pendingMain then
+		local nextMain = pendingMain
+		pendingMain = nil
+		log("MCP-Server %s beendet, starte neu geladenen Code", SERVER_VERSION)
+		return nextMain(displayHandle, argument)   -- Tail-Call: kein Wachsen des Stacks bei vielen Reloads
+	end
 	log("MCP-Server gestoppt (%d HTTP-Anfragen)", served)
 end
 

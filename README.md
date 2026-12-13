@@ -24,9 +24,20 @@ Claude Desktop ──stdio──► ma3-mcp-bridge (Go) ──HTTP──► Lua-
 | `ma3_get_sequence` | nur lesend | View | Eine Sequenz: Einstellungen, läuft sie?, aktuelle Cue, alle Cues mit Trigger, Zeiten und Command je Part |
 | `ma3_get_patch` | nur lesend | View | Gepatchte Fixtures mit FID/CID, Fixture-Typ, Mode, DMX-Adresse, Stage; Sub-Fixtures optional |
 | `ma3_playback_state` | nur lesend | View | Executors einer Page (Standard: aktuelle) mit Objekt, aktueller Cue, Master-Fader, aktiv? |
+| `ma3_get_cue` | nur lesend | View | Eine Cue im Detail: Eigenschaften je Part und Inhalt als Recipe-Zeilen |
+| `ma3_get_executor` | nur lesend | View | Ein Executor im Detail mit allen Faderwerten; ohne `exec` Liste aller Pages |
+| `ma3_get_pool_item` | nur lesend | View | Ein Pool-Eintrag im Detail: Preset-Werte, Gruppen-Fixtures, Makro-Zeilen, Plugin-Komponenten, Timecode/Layout/View-Unterbaum |
+| `ma3_get_fixture` | nur lesend | View | Ein Fixture (FID/CID/Name) mit Typ, Mode, Patch, Sub-Fixtures und DMX-Kanälen samt aktuellem Wert |
+| `ma3_get_fixture_type` | nur lesend | View | Fixture-Typen, DMX-Modes, Kanäle; mit `attributes` die Attribut-Definitionen |
+| `ma3_get_dmx` | nur lesend | View | DMX-Ausgangswerte eines Universums oder eines Fixtures |
+| `ma3_programmer` | nur lesend | View | Aktuelle Selection (FID, Grid-Position), Selection-/MAtricks- und Programmer-Eigenschaften |
+| `ma3_system_state` | nur lesend | View | Abschnitte overview, users, masters, dmx_universes, network, timecode_slots, cmdlines |
+| `ma3_search` | nur lesend | View | Namenssuche über alle Pools, Preset-Pools und den Patch |
 | `ma3_get_object` | nur lesend | View | Roher Objektbaum (ShowData, Root oder DataPool, Pfad oder MA-Adresse); `all_properties` listet alle Eigenschaften |
 | `ma3_check_command` | nur lesend | View | Prüft einen Befehl, ohne ihn auszuführen: benötigte Stufe, auslösendes Wort, erlaubt?, braucht confirm? |
 | `ma3_command` | ändert Daten | je nach Befehl | Befehl ausführen. Ergebnis z. B. `OK` / `Syntax Error` / `Illegal Command` / `Object not found`. Gefährliche Befehle brauchen zusätzlich `confirm=true` |
+
+Welche Bereiche lesbar sind und was die API nicht hergibt: [docs/analysis/read-inventory.md](docs/analysis/read-inventory.md).
 
 Ein neues Tool ist ein einziger `registerTool({...})`-Eintrag in `plugins/ma3_mcp/ma3_mcp.lua` (mit `minLevel` und `covers`).
 
@@ -81,6 +92,16 @@ Die Einstufung steht in **einer** Tabelle im Plugin (`KW`, Abschnitt „Rechte�
 | Admin | Login, Logout, Lua, LuaFile, NewShow, LoadShow, SaveShow, Shutdown, Reboot, Restart, ReloadAllPlugins, Software-Update/-Wechsel, RemoteCommand, RemoteHID, Session-Befehle, SendOSC/SendMIDI/SendMVR, Variablen löschen | User, UserProfile, Plugin, Session; **Makros/Quickeys/Agenda ausführen** (Inhalt unbekannt; bearbeiten = Program) |
 
 Sonderregeln: Wird ein Objekt mit Mindeststufe (z. B. `User`, `Plugin`, `FixtureType`) mit einer ändernden Funktion benutzt, gilt dessen Stufe, z. B. `Set User "MCP" Property "Rights" "Admin"` → Admin. Optionen wie `/Overwrite` oder `/Remove` brauchen mindestens Program. Nur Zahlen ohne Schlüsselwort gelten als Programmer-Eingabe (Program).
+
+## Updates ohne erneuten Import (Hot-Reload, ab 0.4.0)
+
+Der in grandMA3 importierte Code ist nur noch der Starter: Beim Start lädt er die aktuelle `ma3_mcp.lua` aus dem Plugin-Ordner (`%ProgramData%\MALightingTechnology\gma3_library\datapools\plugins\ma3_mcp`) und startet diese. Im Betrieb lädt `POST /reload` die Datei neu, ohne Import:
+
+```powershell
+.\tools\reload-plugin.ps1
+```
+
+Das Skript kopiert das Plugin in den Plugin-Ordner und ruft `/reload` mit dem Token aus `reload.token` auf. Das Token schreibt das Plugin bei jedem Start neu. `/reload` ist kein MCP-Tool, die KI kann es also nicht auslösen. Lässt sich der neue Code nicht laden (z. B. Syntaxfehler), läuft der alte weiter und das Skript zeigt den Fehler.
 
 ## Übersicht aller Tools (wie Swagger UI)
 
