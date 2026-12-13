@@ -37,7 +37,7 @@ local CLIENT_TIMEOUT  = 1.0           -- Sekunden je Lesevorgang eines Clients
 local MAX_BODY        = 1024 * 1024
 local SERVER_NAME     = "grandma3-mcp"
 local SERVER_TITLE    = "grandMA3 MCP Server"
-local SERVER_VERSION  = "0.1.0"
+local SERVER_VERSION  = "0.1.1"
 local LATEST_PROTOCOL = "2025-11-25"
 local SUPPORTED_PROTOCOLS = { ["2025-11-25"] = true, ["2025-06-18"] = true, ["2025-03-26"] = true }
 
@@ -173,11 +173,15 @@ local function dangerousHits(command)
 	for word in stripped:gmatch("%a+") do
 		local w = word:lower()
 		if #w >= 3 then
+			-- ein Treffer je Wort: exakter Treffer vor Abkuerzung (kuerzestes passendes Schluesselwort)
+			local best
 			for _, kw in ipairs(DANGEROUS_KEYWORDS) do
-				if kw:sub(1, #w) == w and not seen[kw] then
-					seen[kw] = true
-					hits[#hits + 1] = kw
-				end
+				if kw == w then best = kw break end
+				if kw:sub(1, #w) == w and (best == nil or #kw < #best) then best = kw end
+			end
+			if best and not seen[best] then
+				seen[best] = true
+				hits[#hits + 1] = (best == w) and best or (word .. " (" .. best .. ")")
 			end
 		end
 	end
@@ -193,6 +197,13 @@ local function hCount(h) return try(function() return h:Count() end) or 0 end
 local function hPtr(h, i) return try(function() return h:Ptr(i) end) end
 local function hGet(h, prop) return try(function() return h:Get(prop) end) end
 
+-- Eigenschaften, die nie ausgegeben werden (im Test lieferte User-Objekte "Password" per Get())
+local function isSecretProperty(name)
+	local n = tostring(name):lower()
+	return n:find("password", 1, true) or n:find("passwd", 1, true) or n:find("secret", 1, true)
+		or n:find("token", 1, true) or n:find("pin", 1, true) == 1
+end
+
 local function describe(h, depth, maxChildren, position, props, budget)
 	budget.n = budget.n + 1
 	local count = hCount(h)
@@ -202,28 +213,32 @@ local function describe(h, depth, maxChildren, position, props, budget)
 		position = position,
 		no = hGet(h, "No"),
 		addr = hAddr(h),
-		child_count = count,
+		child_count = count,   -- Anzahl Slots laut Count(); bei Pools inkl. leerer Slots
 	})
 	if props and #props > 0 then
 		local p = obj()
 		for _, name in ipairs(props) do
-			local v = hGet(h, name)
-			p[name] = v ~= nil and tostring(v) or nil
+			if isSecretProperty(name) then
+				p[name] = "<verborgen>"
+			else
+				local v = hGet(h, name)
+				p[name] = v ~= nil and tostring(v) or nil
+			end
 		end
 		node.properties = p
 	end
 	if depth > 0 and count > 0 then
+		-- Pools haben feste Slots (z. B. 1000), von denen viele leer sind: Ptr() liefert dann nil.
+		-- Deshalb alle Slots durchgehen und nur belegte zaehlen, bis max_children erreicht ist.
 		local children = arr()
-		local limit = math.min(count, maxChildren)
-		for i = 1, limit do
-			if budget.n >= budget.max then
+		for i = 1, count do
+			if #children >= maxChildren or budget.n >= budget.max then
 				node.truncated = true
 				break
 			end
 			local c = hPtr(h, i)
 			if c then children[#children + 1] = describe(c, depth - 1, maxChildren, i, props, budget) end
 		end
-		if count > limit then node.truncated = true end
 		node.children = children
 	end
 	return node
@@ -270,7 +285,7 @@ registerTool({
 	name = "ma3_command",
 	title = "Befehl ausfuehren",
 	description = "Fuehrt einen Befehl in der grandMA3-Befehlszeile aus (wie getippt, ohne 'Please') und gibt "
-		.. "das Ergebnis zurueck: 'OK', 'Syntax Error' oder 'Illegal Command'. Textausgaben von Befehlen "
+		.. "die Rueckmeldung zurueck, z. B. 'OK', 'Syntax Error', 'Illegal Command' oder 'Object not found'. Textausgaben von Befehlen "
 		.. "wie 'List' erscheinen nur in der Command Line History, nicht im Ergebnis. "
 		.. "Befehle, die Daten loeschen/ueberschreiben, die Show wechseln, die Software beenden, den User "
 		.. "wechseln oder Code ausfuehren (z. B. Delete, NewShow, LoadShow, Shutdown, Lua, Store /Overwrite) "
