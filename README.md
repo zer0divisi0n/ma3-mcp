@@ -50,7 +50,7 @@ oder über Menu → Settings → User Configuration. Die Stufe kann jederzeit ge
 Die Einstufung steht in **einer** Tabelle im Plugin (`KW`, Abschnitt „Rechte“). Sie ist unsere Annäherung an MAs Rechte, keine Prüfung durch grandMA3.
 
 - Text in Anführungszeichen wird ignoriert. Mehrere Befehle (`;`) werden einzeln bewertet; es gilt der höchste.
-- Abkürzungen werden aufgelöst (`Seq` → Sequence, `Fix` → Fixture). Passt eine Abkürzung auf mehrere Wörter, gilt die höchste Stufe.
+- Abkürzungen werden über die offiziellen Kurzformen aus dem Handbuch aufgelöst (`D`/`Del` → Delete, `S` → Store, `F`/`Fix` → Fixture, `R` → Reboot). Sonst gilt ein Wortanfang; passt er auf mehrere Wörter, gilt die höchste Stufe.
 - **Unbekannte Wörter → Admin** (fail closed).
 
 | Stufe | Funktionen (Auswahl) | Objekte ohne Funktion (Auswahl) |

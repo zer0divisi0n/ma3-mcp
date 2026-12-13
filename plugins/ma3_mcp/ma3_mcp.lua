@@ -37,7 +37,7 @@ local CLIENT_TIMEOUT  = 1.0           -- Sekunden je Lesevorgang eines Clients
 local MAX_BODY        = 1024 * 1024
 local SERVER_NAME     = "grandma3-mcp"
 local SERVER_TITLE    = "grandMA3 MCP Server"
-local SERVER_VERSION  = "0.2.0"
+local SERVER_VERSION  = "0.2.1"
 local LATEST_PROTOCOL = "2025-11-25"
 local SUPPORTED_PROTOCOLS = { ["2025-11-25"] = true, ["2025-06-18"] = true, ["2025-03-26"] = true }
 
@@ -348,9 +348,73 @@ N("thru", "plus", "minus", "dot", "slash", "asterisk", "dollarsign", "if", "ifac
 -- Optionen (nach "/"), die eine Mindeststufe erzwingen
 local OPTION_MIN = { overwrite = PROGRAM, o = PROGRAM, remove = PROGRAM, r = PROGRAM }
 
--- Schluesselwort aufloesen: exakt, sonst alle Eintraege mit diesem Anfang (ab 2 Zeichen)
+-- Offizielle Kurzformen laut Handbuch ("Type the shortcut ..." auf den Seiten keyword_*), automatisch
+-- ausgelesen. Ein Wort gilt als dieses Schluesselwort, wenn es mit der Kurzform beginnt und ein Anfang
+-- des Schluesselworts ist (z. B. "Del" -> Delete, weil Delete die Kurzform "D" hat, Delay aber "Dela").
+local SHORTCUTS = {
+	["store"]="s",
+	["absolute"]="ab", ["acceleration"]="acc", ["action"]="actio", ["activationgroup"]="ag", ["agenda"]="age", ["align"]="al",
+	["aligntransition"]="alignt", ["appearance"]="ap", ["assign"]="as", ["at"]="a", ["attribute"]="att", ["autocreate"]="ac",
+	["autostore"]="autos", ["bitmap"]="bi", ["black"]="bla", ["blind"]="b", ["block"]="blo", ["bpm"]="bp", ["call"]="cal", ["camera"]="cam",
+	["cancelsoftwareupdate"]="can", ["capture"]="cap", ["changedestination"]="cd", ["changemultcastbase"]="changem",
+	["channel"]="ch", ["channelfunctiondefault"]="channelf", ["channelset"]="channels", ["chatjoin"]="chatj", ["chatleave"]="chatl",
+	["clear"]="cl", ["clearactive"]="ca", ["clearall"]="cleara", ["clearselection"]="cs", ["collect"]="coll", ["collection"]="collecti",
+	["colordefinition"]="colord", ["colortheme"]="col", ["commanddelay"]="com", ["configuration"]="con", ["console"]="cons",
+	["cook"]="coo", ["copy"]="co", ["cue"]="c", ["cueabsolute"]="cuea", ["cuedelay"]="cued", ["cueindelay"]="cueind", ["cueinfade"]="cuei",
+	["cueoutdelay"]="cueoutd", ["cueoutfade"]="cueo", ["cuerelative"]="cuer", ["cueupdate"]="cueu", ["currentenvironment"]="curenv",
+	["currentuser"]="cu", ["currentuserprofile"]="cup", ["datapool"]="da", ["deactivate"]="dea", ["deceleration"]="dec",
+	["decimal16"]="decimal1", ["decimal24"]="decimal2", ["decimal8"]="deci", ["default"]="def", ["delay"]="dela", ["delete"]="d",
+	["deleteglobalvariable"]="deleteg", ["deleteotherversion"]="deleteo", ["deleteuservariable"]="deleteu",
+	["disconnect"]="disc", ["dismiss"]="di", ["display"]="disp", ["dmxaddress"]="dmxa", ["dmxlayer"]="dmxl", ["dmxreadout"]="dmxr",
+	["dmxuniverse"]="dmx", ["doublespeed"]="ds", ["down"]="do", ["drive"]="dr", ["dropownership"]="dro", ["echo"]="ec", ["edit"]="e",
+	["editrecipe"]="editr", ["editsetting"]="edits", ["effect"]="ef", ["eject"]="ej", ["encoderbank"]="encoderban", ["encoderbar"]="en",
+	["endif"]="end", ["environment"]="env", ["exchange"]="exc", ["executor"]="ex", ["export"]="exp", ["extension"]="exte", ["extract"]="ext",
+	["fadercrossfade"]="faderx", ["fadercrossfadea"]="faderxa", ["fadercrossfadeb"]="faderxb", ["fadermaster"]="faderm",
+	["faderrate"]="faderr", ["faderspeed"]="faders", ["fadertemp"]="fadert", ["fadertime"]="faderti", ["fastsync"]="fas",
+	["featuregroup"]="fg", ["filter"]="fil", ["fixture"]="f", ["flash"]="fla", ["flip"]="fli", ["fog"]="fo", ["freeze"]="fr", ["full"]="fu",
+	["generator"]="gen", ["generic"]="generi", ["getglobalvariable"]="getg", ["getuservariable"]="get", ["goboimage"]="gob",
+	["goplus"]="go", ["goto"]="got", ["grid"]="gri", ["gridposition"]="gridp", ["gridstore"]="gs", ["group"]="g", ["halfspeed"]="hs",
+	["help"]="h", ["helpkeyword"]="helpk", ["helplua"]="helpl", ["hex16"]="hex1", ["hex24"]="hex2", ["hex8"]="hex", ["highlight"]="hi",
+	["hold"]="ho", ["houselights"]="hou", ["if"]="i", ["ifactive"]="ifa", ["ifoutput"]="ifo", ["ifprogrammer"]="ifp", ["image"]="ima",
+	["import"]="im", ["index"]="ind", ["insert"]="in", ["integrate"]="int", ["interface"]="inter", ["invert"]="inve", ["invite"]="inv",
+	["joinsession"]="j", ["key"]="k", ["keyboard"]="keyb", ["keyboardshortcut"]="keyboards", ["kill"]="ki", ["knockin"]="kn",
+	["knockout"]="knocko", ["label"]="l", ["layout"]="lay", ["learn"]="lear", ["learnspeed"]="learns", ["leavesession"]="le",
+	["library"]="lib", ["list"]="li", ["listownership"]="listo", ["listreference"]="listr", ["loaded"]="loade", ["loadshow"]="lo",
+	["locate"]="loca", ["lock"]="loc", ["login"]="log", ["logout"]="logo", ["lowlight"]="low", ["lua"]="lu", ["luafile"]="luaf", ["macro"]="m",
+	["marker"]="mar", ["master"]="mas", ["matricks"]="mat", ["measure"]="mea", ["media"]="med", ["memoryinfo"]="me", ["menu"]="men",
+	["messagecenter"]="mes", ["move"]="mo", ["multipatch"]="mu", ["myrunningpreset"]="myrunningp",
+	["myrunningsoundfile"]="myrunningso", ["myrunningtimecode"]="myrunningt", ["natural"]="na", ["ndi"]="nd",
+	["networkspeedtest"]="net", ["newshow"]="new", ["next"]="n", ["nondim"]="non", ["normal"]="no", ["note"]="not", ["nshot"]="ns", ["off"]="of",
+	["offset"]="offs", ["onpc"]="onp", ["oops"]="o", ["osc"]="os", ["outputlayer"]="ou", ["page"]="p", ["part"]="par", ["paste"]="pas",
+	["patch"]="pat", ["pause"]="pau", ["percentfine"]="percentf", ["percentword"]="pe", ["phase"]="ph", ["physical"]="phy", ["plugin"]="pl",
+	["preset"]="pr", ["presetupdate"]="presetu", ["preview"]="previe", ["previous"]="prev", ["processingunit"]="pu",
+	["programmer"]="pro", ["property"]="prop", ["psr"]="ps", ["pyro"]="py", ["quickey"]="q", ["rate"]="ra", ["rdm"]="rd", ["readout"]="rea",
+	["realtimechannel"]="real", ["reboot"]="r", ["recast"]="reca", ["reconnect"]="recon", ["record"]="rec", ["relative"]="relativ",
+	["release"]="rel", ["reloadallplugins"]="rp", ["reloadui"]="ru", ["remote"]="rem", ["remove"]="remov", ["reset"]="rese",
+	["restart"]="res", ["resync"]="resy", ["root"]="ro", ["runningmacro"]="runningm", ["runningplayback"]="runningpl",
+	["runningpreset"]="runningp", ["runningsequence"]="run", ["runningsoundfile"]="runningso", ["runningtimecode"]="runningt",
+	["saveshow"]="sa", ["screenconfiguration"]="screenconf", ["screencontent"]="scre", ["scribble"]="scr", ["seconds"]="sec",
+	["select"]="sel", ["selectfixtures"]="selectf", ["selection"]="selecti", ["sendmvr"]="sendmv", ["sendosc"]="sen", ["session"]="ses",
+	["setglobalvariable"]="setg", ["setuservariable"]="setu", ["shape"]="sha", ["shuffle"]="shuf", ["shutdown"]="sh", ["snapdelay"]="sn",
+	["softwareimport"]="so", ["softwareupdate"]="softwareu", ["sound"]="sou", ["soundchannel"]="sc", ["specialexecutor"]="se",
+	["speed1"]="spee", ["speedmaster"]="speedm", ["stage"]="sta", ["station"]="stat", ["stationsettings"]="stations", ["stomp"]="stom",
+	["swap"]="swa", ["switchtograndma2software"]="swgma2", ["switchtograndma3software"]="swgma3", ["tag"]="ta", ["temp"]="te",
+	["thru"]="t", ["timecode"]="ti", ["toggle"]="to", ["topup"]="topu", ["transition"]="tr", ["type"]="ty", ["uichannel"]="ui",
+	["uigridselection"]="uig", ["unblock"]="ub", ["unlock"]="ul", ["unpress"]="unpr", ["update"]="u", ["updatecontent"]="uc", ["user"]="us",
+	["userprofile"]="upr", ["version"]="ve", ["videos"]="vid", ["view"]="v", ["viewbutton"]="viewb", ["width"]="wi", ["zero"]="z",
+}
+
+-- Schluesselwort aufloesen: exakt, dann ueber die MA-Kurzformen, sonst alle Eintraege mit diesem Anfang (ab 2 Zeichen)
 local function resolveWord(w)
 	if KW[w] then return { KW[w] }, w end
+	local hit, hits = nil, 0
+	for k, short in pairs(SHORTCUTS) do
+		if #w >= #short and w:sub(1, #short) == short and k:sub(1, #w) == w then hits = hits + 1; hit = k end
+	end
+	if hits == 1 then
+		if KW[hit] then return { KW[hit] }, hit end
+		return nil   -- MA-Schluesselwort, das nicht in der Tabelle steht -> unbekannt -> Admin
+	end
 	if #w < 2 then return nil end
 	local found, names = {}, {}
 	for k, e in pairs(KW) do
