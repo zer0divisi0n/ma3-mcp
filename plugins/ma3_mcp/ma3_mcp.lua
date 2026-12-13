@@ -68,6 +68,8 @@ local JSON_OBJ = { __name = "json-object" }
 local JSON_ARR = { __name = "json-array" }
 local function obj(t) return setmetatable(t or {}, JSON_OBJ) end
 local function arr(t) return setmetatable(t or {}, JSON_ARR) end
+-- explizites JSON-null (eine Lua-Tabelle kann keinen nil-Wert halten)
+local JSON_NULL = setmetatable({}, { __name = "json-null" })
 
 -- bevorzugte Schluessel-Reihenfolge (nur fuer bessere Lesbarkeit), Rest alphabetisch
 local KEY_ORDER = {}
@@ -104,7 +106,7 @@ encode = function(v, depth)
 	depth = depth or 0
 	if depth > 64 then error("JSON zu tief verschachtelt") end
 	local t = type(v)
-	if v == nil then return "null"
+	if v == nil or v == JSON_NULL then return "null"
 	elseif t == "boolean" then return tostring(v)
 	elseif t == "number" then
 		if v ~= v or v == math.huge or v == -math.huge then return "null" end
@@ -443,6 +445,8 @@ end
 local function rpcError(id, code, message, data)
 	local e = obj({ code = code, message = message })
 	if data ~= nil then e.data = data end
+	-- JSON-RPC 2.0: ist die id unbekannt (z. B. Parse error), muss "id": null gesendet werden
+	if id == nil then id = JSON_NULL end
 	return obj({ jsonrpc = "2.0", id = id, error = e })
 end
 
