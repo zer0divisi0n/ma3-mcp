@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<GMA3 DataVersion="0.8.84.0">
+    <UserPlugin Name="MCP Socket Test" Version="0.0.1.0" Path="/mcp_socket_test">
+        <ComponentLua Name="mcp_socket_test" FileName="mcp_socket_test.lua" />
+    </UserPlugin>
+</GMA3>

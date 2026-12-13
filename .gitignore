@@ -1,0 +1,11 @@
+# Lokale Kopie des Handbuchs (ca. 477 MB)
+docs/2.5/
+
+# Build-Ausgabe
+dist/
+
+# Editor/OS
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
