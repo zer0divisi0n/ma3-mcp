@@ -17,13 +17,52 @@ Claude Desktop ──stdio──► ma3-mcp-bridge (Go) ──HTTP──► Lua-
 
 ## Tools
 
-| Tool | Art | Zweck |
-|---|---|---|
-| `ma3_info` | nur lesend | Version, Host, User/Profil, Showfile-Status |
-| `ma3_command` | ändert Daten | Befehl in der Befehlszeile ausführen, Ergebnis `OK` / `Syntax Error` / `Illegal Command`. Gefährliche Befehle (Delete, NewShow, LoadShow, Shutdown, Lua, `/Overwrite` …) brauchen `confirm=true` |
-| `ma3_get_object` | nur lesend | Objektbaum durchsuchen (ShowData, Root oder DataPool, Pfad oder MA-Adresse) |
+| Tool | Art | Mindeststufe | Zweck |
+|---|---|---|---|
+| `ma3_info` | nur lesend | View | Version, Host, User/Profil, Showfile-Name und -Status, Rechtestufe des MCP-Users |
+| `ma3_get_object` | nur lesend | View | Objektbaum durchsuchen (ShowData, Root oder DataPool, Pfad oder MA-Adresse) |
+| `ma3_check_command` | nur lesend | View | Prüft einen Befehl, ohne ihn auszuführen: benötigte Stufe, auslösendes Wort, erlaubt?, braucht confirm? |
+| `ma3_command` | ändert Daten | je nach Befehl | Befehl ausführen. Ergebnis z. B. `OK` / `Syntax Error` / `Illegal Command` / `Object not found`. Gefährliche Befehle brauchen zusätzlich `confirm=true` |
 
-Ein neues Tool ist ein einziger `registerTool({...})`-Eintrag in `plugins/ma3_mcp/ma3_mcp.lua`.
+Ein neues Tool ist ein einziger `registerTool({...})`-Eintrag in `plugins/ma3_mcp/ma3_mcp.lua` (mit `minLevel`).
+
+## Rechte über den User „MCP“
+
+Das Plugin läuft in grandMA3 immer mit den Rechten des an der Station eingeloggten Users. Einen eigenen User nur für das Plugin lässt grandMA3 nicht zu: Getestet am 13.12.2026, die Eigenschaft `User` der Befehlszeilen ist aus Lua nicht änderbar. Deshalb bildet das Plugin die Rechtestufen selbst nach:
+
+- Bei **jedem** Tool-Aufruf liest das Plugin die Eigenschaft *Rights* des Show-Users **„MCP“**.
+- Gibt es keinen User „MCP“, gilt **View**, also nur lesen. Das Plugin legt den User nie selbst an.
+- Stufen in aufsteigender Reihenfolge: **View < Playback < Presets < Program < Setup < Admin**. Bedeutung laut Handbuch (*Users and Profiles Configuration*): View = nur Views, Playback = Show abspielen, Presets = Presets updaten / Store /Merge, Program = Programmieren, Setup = Setup, Admin = alles.
+- Abgelehnte Aufrufe kommen als Tool-Fehler zurück. Sie nennen die nötige Stufe, die aktuelle Stufe von „MCP“ und das Wort, das die Ablehnung ausgelöst hat.
+- Der `confirm`-Schutz für gefährliche Befehle gilt **zusätzlich**.
+
+**User anlegen und Stufe setzen** (in grandMA3, als Admin):
+
+```
+Store User "MCP"
+Set User "MCP" Property "Rights" "Program"
+```
+
+oder über Menu → Settings → User Configuration. Die Stufe kann jederzeit geändert werden und gilt sofort, ohne Neustart.
+
+### Wie ma3_command eingestuft wird
+
+Die Einstufung steht in **einer** Tabelle im Plugin (`KW`, Abschnitt „Rechte“). Sie ist unsere Annäherung an MAs Rechte, keine Prüfung durch grandMA3.
+
+- Text in Anführungszeichen wird ignoriert. Mehrere Befehle (`;`) werden einzeln bewertet; es gilt der höchste.
+- Abkürzungen werden aufgelöst (`Seq` → Sequence, `Fix` → Fixture). Passt eine Abkürzung auf mehrere Wörter, gilt die höchste Stufe.
+- **Unbekannte Wörter → Admin** (fail closed).
+
+| Stufe | Funktionen (Auswahl) | Objekte ohne Funktion (Auswahl) |
+|---|---|---|
+| View | List, Version, Help, Menu, Echo, Chat, Call/Select auf Views | View, ViewButton, Display, ScreenConfiguration |
+| Playback | Go/Go+/Go-, GoTo, Pause, Off, On, Toggle, Flash, Temp, Swap, Kill, Solo, Black, Top, Learn, Load, Release, Press, Fader…, Freeze, `At` nur auf Executor/Sequence/Master (Faderwert) | Sequence, Cue, Executor, Page, Master, Timecode, Timer, Sound, World, Filter, Layout |
+| Presets | Update / PresetUpdate auf Presets, Store … /Merge auf Presets | – |
+| Program | At, Clear…, Store, Edit, Copy, Move, Assign, Label, Insert, Delete, Remove, Cut, Paste, Update auf Cues, Record, Knockin/out, Highlight, Blind, Park, Lock, Set, Oops, Block … | Fixture, Channel, Group, Selection, Preset, Programmer, Matricks, Appearance … |
+| Setup | Patch, MultiPatch, Import, Export, Cleanup, EditSetting, ReloadUI, Resync … | FixtureType, DMX-Adressen, Interface, IP, Station, Drive, Library, Root |
+| Admin | Login, Logout, Lua, LuaFile, NewShow, LoadShow, SaveShow, Shutdown, Reboot, Restart, ReloadAllPlugins, Software-Update/-Wechsel, RemoteCommand, RemoteHID, Session-Befehle, SendOSC/SendMIDI/SendMVR, Variablen löschen | User, UserProfile, Plugin, Session; **Makros/Quickeys/Agenda ausführen** (Inhalt unbekannt; bearbeiten = Program) |
+
+Sonderregeln: Wird ein Objekt mit Mindeststufe (z. B. `User`, `Plugin`, `FixtureType`) mit einer ändernden Funktion benutzt, gilt dessen Stufe, z. B. `Set User "MCP" Property "Rights" "Admin"` → Admin. Optionen wie `/Overwrite` oder `/Remove` brauchen mindestens Program. Nur Zahlen ohne Schlüsselwort gelten als Programmer-Eingabe (Program).
 
 ## Übersicht aller Tools (wie Swagger UI)
 
@@ -49,7 +88,7 @@ MCP beschreibt sich selbst: Jeder Client fragt die Tools mit `tools/list` ab, sa
 ## Starten und Stoppen
 
 - Starten: Plugin im Pool antippen oder `Plugin "MA3 MCP"` eingeben.
-  In der Command Line History erscheint `[MA3-MCP] MCP-Server 0.1.0 laeuft: http://127.0.0.1:8765/mcp`.
+  In der Command Line History erscheint `[MA3-MCP] MCP-Server 0.2.0 laeuft: http://127.0.0.1:8765/mcp`.
 - Stoppen: das Plugin noch einmal starten, oder
   ```powershell
   Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/stop

@@ -37,7 +37,7 @@ local CLIENT_TIMEOUT  = 1.0           -- Sekunden je Lesevorgang eines Clients
 local MAX_BODY        = 1024 * 1024
 local SERVER_NAME     = "grandma3-mcp"
 local SERVER_TITLE    = "grandMA3 MCP Server"
-local SERVER_VERSION  = "0.1.1"
+local SERVER_VERSION  = "0.2.0"
 local LATEST_PROTOCOL = "2025-11-25"
 local SUPPORTED_PROTOCOLS = { ["2025-11-25"] = true, ["2025-06-18"] = true, ["2025-03-26"] = true }
 
@@ -244,9 +244,267 @@ local function describe(h, depth, maxChildren, position, props, budget)
 	return node
 end
 
+-- ================================================================ Rechte ueber den Show-User "MCP"
+-- Das Plugin selbst laeuft immer mit den Rechten des an der Station eingeloggten Users (Test vom
+-- 13.12.2026: die Eigenschaft "User" der Befehlszeilen Root/Temp/Cmdlines ist aus Lua nicht aenderbar).
+-- Deshalb bildet das Plugin die MA-Rechtestufen selbst nach: Es liest bei jedem tools/call die Stufe
+-- ("Rights") des Show-Users "MCP" und laesst nur Tools/Befehle zu, die diese Stufe erlaubt.
+-- Gibt es keinen User "MCP", gilt "View" (nur lesen). Das Plugin legt den User nie selbst an.
+--
+-- Stufen laut users_and_profiles_configuration / keyword_user (2.5), aufsteigend:
+--   View      Views aufrufen, kein Programmer
+--   Playback  programmierte Show abspielen, nichts speichern
+--   Presets   bestehende Presets updaten, Store /Merge; keine neuen Objekte, keine Cue-Inhalte
+--   Program   fast alles Programmieren; Live Patch ja, voller Patch nein
+--   Setup     Setup-Einstellungen
+--   Admin     alles
+
+local MCP_USER_NAME = "MCP"
+local LEVELS = { "View", "Playback", "Presets", "Program", "Setup", "Admin" }
+local LEVEL_NUM = {}
+for i, n in ipairs(LEVELS) do LEVEL_NUM[n:lower()] = i end
+LEVEL_NUM["preset"] = LEVEL_NUM["presets"]   -- keyword_user schreibt "Preset"
+local VIEW, PLAYBACK, PRESETS, PROGRAM, SETUP, ADMIN = 1, 2, 3, 4, 5, 6
+local function levelName(n) return LEVELS[n] or "?" end
+
+-- Schluesselwort-Tabelle fuer ma3_command. Arten:
+--   F = Funktion   (Stufe gilt immer, wenn das Wort vorkommt)
+--   O = Objekt     (def = Stufe, wenn kein Funktionswort im Befehl steht, z. B. "Fixture 1" = Auswahl;
+--                   min = Mindeststufe, sobald eine aendernde Funktion > View dabei ist)
+--   I = "erbt"     (Call/Select: Stufe wie ohne Funktion, aber mindestens die angegebene)
+--   N = neutral    (Hilfswoerter, Werte, Zeiten: beeinflussen die Stufe nicht)
+-- Woerter, die hier fehlen, gelten als unbekannt -> Admin (fail closed).
+-- Abkuerzungen (ab 2 Buchstaben) werden auf alle passenden Eintraege aufgeloest; bei mehreren gilt die hoechste Stufe.
+local KW = {}
+local function F(level, ...) for _, k in ipairs({ ... }) do KW[k] = { kind = "F", level = level } end end
+local function O(def, min, ...) for _, k in ipairs({ ... }) do KW[k] = { kind = "O", def = def, min = min } end end
+-- wie O, zusaetzlich run = Stufe, wenn das Objekt mit einer Playback-Funktion ausgefuehrt wird (Go Macro 1)
+local function R(def, min, run, ...) for _, k in ipairs({ ... }) do KW[k] = { kind = "O", def = def, min = min, run = run } end end
+local function I(level, ...) for _, k in ipairs({ ... }) do KW[k] = { kind = "I", level = level } end end
+local function N(...) for _, k in ipairs({ ... }) do KW[k] = { kind = "N" } end end
+
+-- Funktionen
+F(VIEW,     "list", "listownership", "listreference", "listcrashlog", "version", "help", "helpkeyword",
+            "echo", "chat", "chatjoin", "chatleave", "menu", "memoryinfo", "please")
+F(PLAYBACK, "go", "goplus", "gominus", "goto", "gofastforward", "gofastbackward", "pause", "off", "on",
+            "toggle", "flash", "temp", "swap", "kill", "solo", "black", "top", "learn", "learnspeed",
+            "doublespeed", "halfspeed", "fadermaster", "fadertemp", "faderspeed", "faderrate", "fadertime",
+            "fadercrossfade", "fadercrossfadea", "fadercrossfadeb", "hold", "load", "next", "previous",
+            "nexty", "previousy", "nextz", "previousz", "stomp", "release", "press", "unpress",
+            "houselights", "fog", "pyro", "freeze", "fastsync", "deactivate", "dismiss")
+F(PRESETS,  "update", "presetupdate")
+F(PROGRAM,  "at", "clear", "clearactive", "clearall", "clearselection", "store", "edit", "copy", "move",
+            "assign", "label", "insert", "remove", "cut", "paste", "delete", "cueupdate", "extract",
+            "record", "capture", "cook", "recast", "integrate", "knockin", "knockout", "blind", "highlight",
+            "lowlight", "preview", "invert", "align", "aligntransition", "flip", "shuffle", "measure",
+            "step", "clone", "gridstore", "gridposition", "uigridselection", "selectfixtures", "autocreate",
+            "autostore", "block", "unblock", "note", "oops", "park", "unpark", "default", "zero", "normal",
+            "nondim", "lock", "unlock", "set", "editrecipe", "updatecontent", "tag", "collect",
+            "setuservariable", "setglobalvariable", "getuservariable", "getglobalvariable")
+F(SETUP,    "patch", "multipatch", "import", "export", "cleanup", "editsetting", "eject", "networkspeedtest",
+            "reconnect", "keyboardshortcut", "commanddelay", "renderquality", "reloadui", "helplua",
+            "changedestination", "changemultcastbase", "dumplog", "copycrashlog", "dropownership", "resync")
+F(ADMIN,    "login", "logout", "lua", "luafile", "newshow", "loadshow", "saveshow", "shutdown", "reboot",
+            "restart", "reloadallplugins", "softwareupdate", "softwareimport", "cancelsoftwareupdate",
+            "deleteotherversion", "switchtograndma2software", "switchtograndma3software", "remotecommand",
+            "remotehid", "joinsession", "leavesession", "invite", "disconnect", "sendosc", "sendmidi",
+            "sendmvr", "deleteglobalvariable", "deleteuservariable")
+
+-- "erbende" Funktionen
+I(VIEW,     "call", "select")
+
+-- Objekte: def (ohne Funktion), min (mit aendernder Funktion)
+O(PROGRAM,  VIEW,    "fixture", "channel", "group", "selection", "preset", "programmer", "part", "matricks",
+                     "shape", "generator", "effect", "phaser", "attribute", "feature", "featuregroup",
+                     "channelset", "uichannel", "realtimechannel", "subfixture")
+O(PLAYBACK, VIEW,    "sequence", "cue", "executor", "page", "master", "specialexecutor", "timecode",
+                     "timecodeslot", "timer", "sound", "soundchannel", "world", "filter", "speedmaster",
+                     "layout", "camera", "stage", "marker", "media", "videos", "ndi")
+O(VIEW,     VIEW,    "view", "viewbutton", "screenconfiguration", "screencontent", "display", "encoderbank",
+                     "encoderbar", "colortheme", "messagecenter")
+O(PROGRAM,  VIEW,    "appearance", "scribble", "gel", "image", "goboimage", "mesh", "bitmap", "colordefinition",
+                     "recipe", "datapool", "configuration", "extension", "environment")
+O(SETUP,    SETUP,   "fixturetype", "dmxaddress", "dmxuniverse", "dmxlayer", "fixtureclass", "fixturelayer",
+                     "outputlayer", "interface", "ip", "station", "stationsettings", "console", "onpc",
+                     "networknode", "processingunit", "drive", "library", "root", "keyboard", "osc",
+                     "remote", "dmx", "rdm", "psr", "fixturetypes")
+-- Makros, Quickeys und Agenda fuehren gespeicherte Befehle unbekannten Inhalts aus -> Ausfuehren = Admin,
+-- Bearbeiten = Program. Plugins (Lua) und User/Profile/Session immer Admin.
+R(ADMIN,    PROGRAM, ADMIN, "macro", "quickey", "agenda")
+O(ADMIN,    ADMIN,   "user", "userprofile", "plugin", "session", "user1", "user2")
+
+-- neutrale Hilfswoerter, Werte, Zeiten, Bedingungen
+N("thru", "plus", "minus", "dot", "slash", "asterisk", "dollarsign", "if", "ifactive", "ifoutput",
+  "ifprogrammer", "endif", "property", "percent", "percentfine", "decimal8", "decimal16", "decimal24",
+  "hex8", "hex16", "hex24", "natural", "physical", "absolute", "relative", "seconds", "hz", "bpm", "time",
+  "fade", "delay", "speed", "speed1", "acceleration", "deceleration", "phase", "width", "transition",
+  "snapdelay", "cuedelay", "cuefade", "cueindelay", "cueinfade", "cueoutdelay", "cueoutfade", "cueabsolute",
+  "cuerelative", "offset", "rate", "full", "currentuser", "currentuserprofile", "currentenvironment",
+  "myrunningmacro", "myrunningplayback", "myrunningpreset", "myrunningsequence", "myrunningsoundfile",
+  "myrunningtimecode", "myrunningtimer", "runningmacro", "runningplayback", "runningpreset",
+  "runningsequence", "runningsoundfile", "runningtimecode", "runningtimer", "loaded", "index", "type",
+  "readout", "dmxreadout", "grid", "equal", "semicolon", "hashsquarebrackets")
+
+-- Optionen (nach "/"), die eine Mindeststufe erzwingen
+local OPTION_MIN = { overwrite = PROGRAM, o = PROGRAM, remove = PROGRAM, r = PROGRAM }
+
+-- Schluesselwort aufloesen: exakt, sonst alle Eintraege mit diesem Anfang (ab 2 Zeichen)
+local function resolveWord(w)
+	if KW[w] then return { KW[w] }, w end
+	if #w < 2 then return nil end
+	local found, names = {}, {}
+	for k, e in pairs(KW) do
+		if k:sub(1, #w) == w then found[#found + 1] = e; names[#names + 1] = k end
+	end
+	if #found == 0 then return nil end
+	table.sort(names, function(a, b) return #a < #b or (#a == #b and a < b) end)
+	-- ist der kuerzeste Treffer Anfang aller anderen (fix -> fixture, fixturetype ...), nimm ihn
+	local shortest, all = names[1], true
+	for _, n in ipairs(names) do if n:sub(1, #shortest) ~= shortest then all = false break end end
+	if all then return { KW[shortest] }, shortest end
+	return found, table.concat(names, "/")
+end
+
+-- Klassifiziert einen Befehl. Rueckgabe: { level = n, reason = "...", parts = {...} }
+local function classifyCommand(command)
+	local stripped = command:gsub('"[^"]*"', " "):gsub("'[^']*'", " ")
+	local overall = { level = VIEW, reason = "nur lesende Woerter" }
+	local parts = {}
+	for sub in (stripped .. ";"):gmatch("([^;]*);") do
+	if trim(sub) ~= "" then
+		local funcLevel, funcWord = nil, nil
+		local inheritLevel, inheritWord = nil, nil
+		local objDef, objDefWord, objMin, objMinWord = nil, nil, VIEW, nil
+		local objRun, objRunWord = VIEW, nil
+		local unknown = nil
+		local hasStore, hasMerge, onlyPresetObjs, objCount = false, false, true, 0
+		local funcWords, onlyPlaybackObjs = {}, true
+		local optMin, optWord = VIEW, nil
+
+		for opt in sub:gmatch("/%s*(%a+)") do
+			local o = opt:lower()
+			if o == "merge" or o == "m" then hasMerge = true end
+			local need = OPTION_MIN[o]
+			if need and need > optMin then optMin, optWord = need, "/" .. opt end
+		end
+		local words = sub:gsub("/%s*%a+", " ")
+		for raw in words:gmatch("%a[%w_]*") do
+			local w = raw:lower():gsub("_", "")
+			local entries, name = resolveWord(w)
+			if not entries then
+				unknown = unknown or raw
+			else
+				-- bei mehrdeutigen Abkuerzungen: hoechste Stufe gewinnt
+				local fl, il, od, om, isObj, isFunc = nil, nil, nil, nil, false, false
+				for _, e in ipairs(entries) do
+					if e.kind == "F" then isFunc = true; fl = math.max(fl or 0, e.level)
+					elseif e.kind == "I" then il = math.max(il or 0, e.level)
+					elseif e.kind == "O" then isObj = true; od = math.max(od or 0, e.def); om = math.max(om or 0, e.min) end
+				end
+				if isFunc and isObj then fl = math.max(fl, od, om) end   -- gemischt: als Funktion werten
+				local label = (name == w) and raw or (raw .. " (" .. name .. ")")
+				if fl then
+					funcWords[name or w] = true
+					if not funcLevel or fl > funcLevel then funcLevel, funcWord = fl, label end
+					if w == "store" or name == "store" then hasStore = true end
+				elseif il then
+					if not inheritLevel or il > inheritLevel then inheritLevel, inheritWord = il, label end
+				elseif od then
+					objCount = objCount + 1
+					if w ~= "preset" and name ~= "preset" then onlyPresetObjs = false end
+					if od ~= PLAYBACK then onlyPlaybackObjs = false end
+					if not objDef or od > objDef then objDef, objDefWord = od, label end
+					if om > objMin then objMin, objMinWord = om, label end
+					for _, e in ipairs(entries) do
+						if e.run and e.run > objRun then objRun, objRunWord = e.run, label end
+					end
+				end
+			end
+		end
+
+		local level, why
+		if unknown then
+			level, why = ADMIN, "unbekanntes Wort '" .. unknown .. "' (fail closed)"
+		elseif funcLevel then
+			level, why = funcLevel, "Funktion '" .. funcWord .. "'"
+			-- Store /Merge auf bestehende Presets ist laut Handbuch schon mit "Presets" erlaubt
+			if hasStore and hasMerge and objCount > 0 and onlyPresetObjs and funcLevel == PROGRAM then
+				level, why = PRESETS, "Store /Merge auf Preset"
+			end
+			-- Update (Stufe Presets) auf etwas anderes als Presets, z. B. Cues: laut Handbuch erst ab Program
+			if level == PRESETS and (objCount == 0 or not onlyPresetObjs) then
+				level, why = PROGRAM, "Funktion '" .. funcWord .. "' auf Nicht-Preset"
+			end
+			-- "At" nur auf Playback-Objekte (z. B. Executor 201 At 50 = Faderwert) ist Abspielen, kein Programmieren
+			local onlyAt = funcWords["at"] and next(funcWords, nil) ~= nil
+			for fw in pairs(funcWords) do if fw ~= "at" then onlyAt = false end end
+			if onlyAt and objCount > 0 and onlyPlaybackObjs and level == PROGRAM then
+				level, why = PLAYBACK, "'At' auf Playback-Objekt"
+			end
+			if level > VIEW and objMin > level then level, why = objMin, "Objekt '" .. objMinWord .. "'" end
+			if funcLevel == PLAYBACK and objRun > level then level, why = objRun, "Ausfuehren von '" .. objRunWord .. "'" end
+		elseif objDef then
+			level, why = objDef, "Objekt '" .. objDefWord .. "' ohne Funktion"
+			if inheritLevel and inheritLevel > level then level, why = inheritLevel, "Funktion '" .. inheritWord .. "'" end
+		elseif inheritLevel then
+			level, why = inheritLevel, "Funktion '" .. inheritWord .. "'"
+		elseif sub:match("%d") then
+			level, why = PROGRAM, "nur Zahlen/Hilfswoerter (Programmer-Eingabe)"
+		else
+			level, why = VIEW, "leer"
+		end
+		if optMin > level then level, why = optMin, "Option '" .. optWord .. "'" end
+		parts[#parts + 1] = obj({ command = trim(sub), level = levelName(level), reason = why })
+		if level > overall.level or (#parts == 1) then overall = { level = level, reason = why } end
+	end
+	end
+	overall.parts = parts
+	return overall
+end
+
+-- liest die Stufe des Show-Users "MCP" (bei jedem Aufruf, kein Cache)
+local function mcpRights()
+	local users = nil
+	local sd = try(ShowData)
+	if sd then
+		for i = 1, hCount(sd) do
+			local c = hPtr(sd, i)
+			if c and hName(c) == "Users" then users = c break end
+		end
+	end
+	if users then
+		for i = 1, hCount(users) do
+			local u = hPtr(users, i)
+			local nm = u and hName(u)
+			if nm and tostring(nm):lower() == MCP_USER_NAME:lower() then
+				local r = tostring(hGet(u, "Rights") or ""):lower()
+				local n = LEVEL_NUM[r]
+				return { present = true, level = n or VIEW, name = n and levelName(n) or ("unbekannt: " .. r .. " -> View") }
+			end
+		end
+	end
+	return { present = false, level = VIEW, name = "View" }
+end
+
+local MCP_USER_HINT = "Lege in grandMA3 einen User \"" .. MCP_USER_NAME .. "\" an (Menu -> Settings -> User Configuration "
+	.. "oder Befehl: Store User \"" .. MCP_USER_NAME .. "\") und setze seine Rechte "
+	.. "(z. B. Set User \"" .. MCP_USER_NAME .. "\" Property \"Rights\" \"Program\")."
+
+local function rightsDenied(required, rights, what)
+	local msg = string.format("Nicht erlaubt: %s braucht die Rechtestufe %s, der User \"%s\" hat %s.",
+		what, levelName(required), MCP_USER_NAME, rights.name)
+	if not rights.present then
+		msg = msg .. " Es gibt keinen User \"" .. MCP_USER_NAME .. "\", daher gilt View. " .. MCP_USER_HINT
+	else
+		msg = msg .. " Die Stufe laesst sich in grandMA3 beim User \"" .. MCP_USER_NAME .. "\" aendern."
+	end
+	return msg
+end
+
 -- ================================================================ Tools
 -- Ein Tool = ein Eintrag in dieser Tabelle. Felder:
---   name, title, description, inputSchema (JSON Schema), annotations (optional), handler(args)
+--   name, title, description, inputSchema (JSON Schema), annotations (optional), minLevel (Rechtestufe,
+--   Standard Admin), levelText (optional, fuer die Beschreibung), handler(args, rights)
 -- handler gibt eine Tabelle (structuredContent) oder einen String zurueck;
 -- bei Fehlern: return nil, "Meldung"  (oder error(...)) -> Ergebnis mit isError = true.
 
@@ -261,11 +519,21 @@ registerTool({
 	name = "ma3_info",
 	title = "System-Info",
 	description = "Liefert grandMA3-Version, Host-Betriebssystem und -Typ, aktuellen User und User-Profil "
-		.. "sowie den Showfile-Status (inkl. ob ungespeicherte Aenderungen vorliegen).",
+		.. "sowie den Showfile-Namen und -Status (inkl. ob ungespeicherte Aenderungen vorliegen). Zeigt ausserdem, "
+		.. "ob der User \"MCP\" existiert und welche Rechtestufe der MCP-Server damit hat.",
 	inputSchema = obj({ type = "object", properties = obj(), additionalProperties = false }),
 	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
-	handler = function(args)
+	minLevel = VIEW,
+	handler = function(args, rights)
 		local user, profile = try(CurrentUser), try(CurrentProfile)
+		local showfile
+		local root = try(Root)
+		if root then
+			for i = 1, hCount(root) do
+				local c = hPtr(root, i)
+				if c and hName(c) == "MAnetSocket" then showfile = hGet(c, "ShowFile") break end
+			end
+		end
 		return obj({
 			version = try(Version),
 			host_os = try(HostOS),
@@ -273,10 +541,15 @@ registerTool({
 			host_subtype = try(HostSubType),
 			user = user and hName(user) or nil,
 			user_profile = profile and hName(profile) or nil,
+			showfile = showfile,
 			showfile_status = try(GetShowFileStatus),
 			unsaved_changes = try(NeedShowSave),
 			lua = _VERSION,
 			mcp_server = SERVER_NAME .. " " .. SERVER_VERSION,
+			mcp_user = MCP_USER_NAME,
+			mcp_user_present = rights.present,
+			mcp_rights = rights.name,
+			mcp_rights_hint = (not rights.present) and MCP_USER_HINT or nil,
 		})
 	end,
 })
@@ -289,7 +562,8 @@ registerTool({
 		.. "wie 'List' erscheinen nur in der Command Line History, nicht im Ergebnis. "
 		.. "Befehle, die Daten loeschen/ueberschreiben, die Show wechseln, die Software beenden, den User "
 		.. "wechseln oder Code ausfuehren (z. B. Delete, NewShow, LoadShow, Shutdown, Lua, Store /Overwrite) "
-		.. "werden nur mit confirm=true ausgefuehrt. Beispiele: 'Fixture 1 At 75', 'Go+ Sequence 1', 'ClearAll'.",
+		.. "werden nur mit confirm=true ausgefuehrt. Zusaetzlich muss die Rechtestufe des Users \"MCP\" fuer den "
+		.. "Befehl reichen (pruefen mit ma3_check_command). Beispiele: 'Fixture 1 At 75', 'Go+ Sequence 1', 'ClearAll'.",
 	inputSchema = obj({
 		type = "object",
 		properties = obj({
@@ -301,9 +575,17 @@ registerTool({
 		additionalProperties = false,
 	}),
 	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = false }),
-	handler = function(args)
+	minLevel = VIEW,
+	levelText = "abhaengig vom Befehl (View bis Admin, siehe ma3_check_command)",
+	handler = function(args, rights)
 		local command = trim(args.command or "")
 		if command == "" then return nil, "Leerer Befehl." end
+		local cls = classifyCommand(command)
+		if rights.level < cls.level then
+			return nil, rightsDenied(cls.level, rights, "Der Befehl (" .. cls.reason .. ")"),
+				obj({ command = command, required_level = levelName(cls.level), mcp_rights = rights.name,
+					reason = cls.reason, parts = arr(cls.parts) })
+		end
 		local hits = dangerousHits(command)
 		if #hits > 0 and args.confirm ~= true then
 			return nil, "Nicht ausgefuehrt: Der Befehl enthaelt potenziell gefaehrliche Schluesselwoerter ("
@@ -313,7 +595,8 @@ registerTool({
 		if not ok then return nil, "Cmd() ist fehlgeschlagen: " .. tostring(res) end
 		local result = tostring(res)
 		log("Befehl: %s -> %s", command, result)
-		local data = obj({ command = command, result = result, ok = (result == "OK"), guarded_keywords = arr(hits) })
+		local data = obj({ command = command, result = result, ok = (result == "OK"), guarded_keywords = arr(hits),
+			required_level = levelName(cls.level), mcp_rights = rights.name })
 		if result ~= "OK" then return nil, "grandMA3 meldet: " .. result .. " (Befehl: " .. command .. ")", data end
 		return data
 	end,
@@ -344,6 +627,7 @@ registerTool({
 		additionalProperties = false,
 	}),
 	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
 	handler = function(args)
 		local h, where
 		if args.address and trim(args.address) ~= "" then
@@ -387,11 +671,50 @@ registerTool({
 	end,
 })
 
+registerTool({
+	name = "ma3_check_command",
+	title = "Befehl pruefen",
+	description = "Prueft einen Befehl, ohne ihn auszufuehren: welche Rechtestufe er braucht (View, Playback, Presets, "
+		.. "Program, Setup, Admin), welches Wort das ausloest, welche Stufe der User \"MCP\" gerade hat, ob er also "
+		.. "erlaubt waere, und ob er zusaetzlich confirm=true braeuchte.",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			command = obj({ type = "string", description = "Zu pruefender Befehl, z. B. 'Store Macro 5'" }),
+		}),
+		required = arr({ "command" }),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
+	handler = function(args, rights)
+		local command = trim(args.command or "")
+		if command == "" then return nil, "Leerer Befehl." end
+		local cls = classifyCommand(command)
+		local hits = dangerousHits(command)
+		return obj({
+			command = command,
+			required_level = levelName(cls.level),
+			reason = cls.reason,
+			parts = arr(cls.parts),
+			mcp_user_present = rights.present,
+			mcp_rights = rights.name,
+			allowed = rights.level >= cls.level,
+			needs_confirm = #hits > 0,
+			guarded_keywords = arr(hits),
+		})
+	end,
+})
+
+local function toolDescription(t)
+	return t.description .. " Mindest-Rechtestufe: " .. (t.levelText or levelName(t.minLevel or ADMIN)) .. "."
+end
+
 local function toolsListResult()
 	local list = arr()
 	for _, t in ipairs(TOOLS) do
 		list[#list + 1] = obj({
-			name = t.name, title = t.title, description = t.description,
+			name = t.name, title = t.title, description = toolDescription(t),
 			inputSchema = t.inputSchema, annotations = t.annotations,
 		})
 	end
@@ -481,7 +804,16 @@ local function callTool(params)
 	local valid, why = validateArgs(tool.inputSchema, args)
 	if not valid then return nil, -32602, why end
 
-	local ok, data, errMsg, errData = pcall(tool.handler, args)
+	-- Rechtestufe des Users "MCP" bei jedem Aufruf frisch lesen
+	local okR, rights = pcall(mcpRights)
+	if not okR or type(rights) ~= "table" then rights = { present = false, level = VIEW, name = "View" } end
+	local need = tool.minLevel or ADMIN
+	local ok, data, errMsg, errData
+	if rights.level < need then
+		ok, data, errMsg = true, nil, rightsDenied(need, rights, "Das Tool " .. tool.name)
+	else
+		ok, data, errMsg, errData = pcall(tool.handler, args, rights)
+	end
 	local isError, payload, text = false, nil, nil
 	if not ok then
 		isError, text = true, "Fehler im Tool: " .. tostring(data)
@@ -626,9 +958,12 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 label{display:block;margin:10px 0 2px;font-weight:600}label small{font-weight:400;color:var(--muted)}
 input[type=text],input[type=number],select,textarea{width:100%;padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
 button{margin-top:12px;padding:8px 16px;border:0;border-radius:6px;background:var(--accent);color:#fff;font-weight:600;cursor:pointer}
+.rights{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:8px;padding:12px 16px;margin:0 0 20px}
+.rights b{font-size:18px}
 h3{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:16px 0 4px}
 </style></head><body><main>
 <h1 id="title"></h1><div class="muted" id="sub"></div><div class="meta" id="meta"></div>
+<div class="rights" id="rights"></div>
 <div id="tools"></div>
 <p class="muted">Diese Seite wird live aus der Tool-Tabelle des Plugins erzeugt. Maschinenlesbar: <a href="/tools.json">/tools.json</a>. Fuer Entwicklung: <code>npx @modelcontextprotocol/inspector</code>.</p>
 </main>
@@ -642,6 +977,13 @@ document.getElementById('sub').textContent = D.server.name + ' ' + D.server.vers
 const meta = document.getElementById('meta');
 [['Endpoint', D.endpoint], ['Transport', 'Streamable HTTP (JSON)'], ['Protokoll', D.protocolVersion], ['grandMA3', D.ma3 || '?']]
   .forEach(([k, v]) => meta.append($('span', {}, k + ': ', $('code', {}, v))));
+{
+  const r = document.getElementById('rights'), m = D.mcp || {};
+  r.append($('div', {}, 'Rechtestufe des MCP-Servers: ', $('b', {}, m.rights || '?'),
+    $('span', { class: 'muted' }, m.present ? '  (User "' + m.user + '" in der Show)' : '  (kein User "' + m.user + '" in der Show, daher nur lesen)')));
+  if (m.hint) r.append($('div', { class: 'muted' }, m.hint));
+  r.append($('div', { class: 'muted' }, 'Stufen: View < Playback < Presets < Program < Setup < Admin. Die Stufe wird bei jedem Aufruf neu gelesen.'));
+}
 let rid = 1;
 for (const t of D.tools) {
   const a = t.annotations || {};
@@ -693,6 +1035,12 @@ local function overviewHtml()
 		endpoint = "http://" .. HOST .. ":" .. PORT .. "/mcp",
 		protocolVersion = LATEST_PROTOCOL,
 		ma3 = try(Version),
+		mcp = (function()
+			local okR, r = pcall(mcpRights)
+			if not okR then r = { present = false, name = "View" } end
+			return obj({ user = MCP_USER_NAME, present = r.present, rights = r.name,
+				hint = (not r.present) and MCP_USER_HINT or nil })
+		end)(),
 		tools = toolsListResult().tools,
 	}))
 	data = data:gsub("</", "<\\/")
