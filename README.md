@@ -20,11 +20,29 @@ Claude Desktop ──stdio──► ma3-mcp-bridge (Go) ──HTTP──► Lua-
 | Tool | Art | Mindeststufe | Zweck |
 |---|---|---|---|
 | `ma3_info` | nur lesend | View | Version, Host, User/Profil, Showfile-Name und -Status, Rechtestufe des MCP-Users |
-| `ma3_get_object` | nur lesend | View | Objektbaum durchsuchen (ShowData, Root oder DataPool, Pfad oder MA-Adresse) |
+| `ma3_list_pool` | nur lesend | View | Belegte Einträge eines Pools (Sequences, Groups, Macros, Presets/4, Pages, Views, Users …) mit Nummer, Name, Notiz, Appearance; Filter from/to, Blättern mit next_from |
+| `ma3_get_sequence` | nur lesend | View | Eine Sequenz: Einstellungen, läuft sie?, aktuelle Cue, alle Cues mit Trigger, Zeiten und Command je Part |
+| `ma3_get_patch` | nur lesend | View | Gepatchte Fixtures mit FID/CID, Fixture-Typ, Mode, DMX-Adresse, Stage; Sub-Fixtures optional |
+| `ma3_playback_state` | nur lesend | View | Executors einer Page (Standard: aktuelle) mit Objekt, aktueller Cue, Master-Fader, aktiv? |
+| `ma3_get_object` | nur lesend | View | Roher Objektbaum (ShowData, Root oder DataPool, Pfad oder MA-Adresse); `all_properties` listet alle Eigenschaften |
 | `ma3_check_command` | nur lesend | View | Prüft einen Befehl, ohne ihn auszuführen: benötigte Stufe, auslösendes Wort, erlaubt?, braucht confirm? |
 | `ma3_command` | ändert Daten | je nach Befehl | Befehl ausführen. Ergebnis z. B. `OK` / `Syntax Error` / `Illegal Command` / `Object not found`. Gefährliche Befehle brauchen zusätzlich `confirm=true` |
 
-Ein neues Tool ist ein einziger `registerTool({...})`-Eintrag in `plugins/ma3_mcp/ma3_mcp.lua` (mit `minLevel`).
+Ein neues Tool ist ein einziger `registerTool({...})`-Eintrag in `plugins/ma3_mcp/ma3_mcp.lua` (mit `minLevel` und `covers`).
+
+### CRUD-Abdeckung
+
+Welche Bereiche (Sequenzen, Cues, Presets, Patch, Executors …) mit welchen Operationen (Create, Read, Update, Delete) schon ein eigenes Tool haben, zeigt das Plugin selbst:
+
+- **http://127.0.0.1:8765/coverage**: Tabelle Bereiche × C/R/U/D. Grün = eigenes Tool, gelb schraffiert = nur über `ma3_command` / `ma3_get_object`, grau = nicht abgedeckt. Dazu je Tool die Mindeststufe und die CRUD-Zusammenfassung.
+- **http://127.0.0.1:8765/coverage.json**: dasselbe als JSON.
+- Schnappschuss im Repo: [docs/mcp-coverage.html](docs/mcp-coverage.html) (und `docs/mcp-coverage.json`).
+
+Die Tabelle entsteht aus dem Feld `covers` jedes Tools und der Bereichsliste `AREAS` im Plugin. **Nach jedem neuen Tool** (Plugin neu importieren, starten) den Schnappschuss aktualisieren:
+
+```powershell
+.\tools\update-coverage.ps1
+```
 
 ## Rechte über den User „MCP“
 
@@ -70,6 +88,7 @@ Solange das Plugin läuft:
 
 - **http://127.0.0.1:8765/**: Übersichtsseite, die live aus der Tool-Tabelle erzeugt wird. Sie zeigt jedes Tool mit Beschreibung, Hinweisen (nur lesend / ändert Daten) und dem `inputSchema`, dazu ein Formular zum direkten Aufrufen.
 - **http://127.0.0.1:8765/tools.json**: das `tools/list`-Ergebnis als JSON.
+- **http://127.0.0.1:8765/coverage**: CRUD-Abdeckung (siehe oben).
 - **MCP Inspector**, das übliche Entwicklungswerkzeug für MCP-Server:
   ```powershell
   npx @modelcontextprotocol/inspector

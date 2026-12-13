@@ -6,6 +6,7 @@
 --   MCP:     POST http://127.0.0.1:8765/mcp
 --   Info:    GET  http://127.0.0.1:8765/            (Uebersichtsseite mit allen Tools)
 --            GET  http://127.0.0.1:8765/tools.json  (tools/list-Ergebnis)
+--            GET  http://127.0.0.1:8765/coverage    (CRUD-Abdeckung je Bereich, auch /coverage.json)
 --   Stopp:   POST http://127.0.0.1:8765/stop
 --
 -- Aufbau und Muster nach MAs eigenem Lua-Webserver
@@ -37,7 +38,7 @@ local CLIENT_TIMEOUT  = 1.0           -- Sekunden je Lesevorgang eines Clients
 local MAX_BODY        = 1024 * 1024
 local SERVER_NAME     = "grandma3-mcp"
 local SERVER_TITLE    = "grandMA3 MCP Server"
-local SERVER_VERSION  = "0.2.1"
+local SERVER_VERSION  = "0.3.0"
 local LATEST_PROTOCOL = "2025-11-25"
 local SUPPORTED_PROTOCOLS = { ["2025-11-25"] = true, ["2025-06-18"] = true, ["2025-03-26"] = true }
 
@@ -568,7 +569,9 @@ end
 -- ================================================================ Tools
 -- Ein Tool = ein Eintrag in dieser Tabelle. Felder:
 --   name, title, description, inputSchema (JSON Schema), annotations (optional), minLevel (Rechtestufe,
---   Standard Admin), levelText (optional, fuer die Beschreibung), handler(args, rights)
+--   Standard Admin), levelText (optional, fuer die Beschreibung), handler(args, rights),
+--   covers (Liste { Bereich, "CRUD-Teilmenge" } fuer /coverage; Bereiche siehe AREAS),
+--   generic (optional: Text, wenn das Tool generisch ist und deshalb nicht in covers steht)
 -- handler gibt eine Tabelle (structuredContent) oder einen String zurueck;
 -- bei Fehlern: return nil, "Meldung"  (oder error(...)) -> Ergebnis mit isError = true.
 
@@ -588,6 +591,7 @@ registerTool({
 	inputSchema = obj({ type = "object", properties = obj(), additionalProperties = false }),
 	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
 	minLevel = VIEW,
+	covers = { { "System", "R" }, { "Showfile", "R" }, { "Rights", "R" } },
 	handler = function(args, rights)
 		local user, profile = try(CurrentUser), try(CurrentProfile)
 		local showfile
@@ -641,6 +645,7 @@ registerTool({
 	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = false }),
 	minLevel = VIEW,
 	levelText = "abhaengig vom Befehl (View bis Admin, siehe ma3_check_command)",
+	generic = "C/U/D ueber die Befehlszeile",
 	handler = function(args, rights)
 		local command = trim(args.command or "")
 		if command == "" then return nil, "Leerer Befehl." end
@@ -687,11 +692,14 @@ registerTool({
 				description = "Maximale Zahl Kinder je Objekt" }),
 			properties = obj({ type = "array", items = obj({ type = "string" }),
 				description = "Optionale Eigenschaften, die per Get() gelesen werden, z. B. ['Note','Tracking']" }),
+			all_properties = obj({ type = "boolean", default = false,
+				description = "Alle Eigenschaften des Startobjekts auflisten (PropertyCount/PropertyName), z. B. um Namen fuer 'properties' zu finden" }),
 		}),
 		additionalProperties = false,
 	}),
 	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
 	minLevel = VIEW,
+	generic = "R (roher Objektbaum)",
 	handler = function(args)
 		local h, where
 		if args.address and trim(args.address) ~= "" then
@@ -731,6 +739,27 @@ registerTool({
 		local budget = { n = 0, max = 2000 }
 		local node = describe(h, args.depth or 1, args.max_children or 50, nil, props, budget)
 		node.resolved_from = where
+		if args.all_properties then
+			-- PropertyCount()/PropertyName(i) sind im Handbuch 2.5 nicht beschrieben, existieren aber im Objekt-API;
+			-- deshalb abgesichert und 0- wie 1-basiert probiert
+			local pc = try(function() return h:PropertyCount() end)
+			local all = obj()
+			if pc then
+				for i = 0, pc do
+					local pn = try(function() return h:PropertyName(i) end)
+					if pn and all[pn] == nil then
+						if isSecretProperty(pn) then all[pn] = "<verborgen>"
+						else
+							local v = hGet(h, pn)
+							all[pn] = v ~= nil and tostring(v) or JSON_NULL
+						end
+					end
+				end
+				node.all_properties = all
+			else
+				node.all_properties_error = "PropertyCount() nicht verfuegbar"
+			end
+		end
 		return node
 	end,
 })
@@ -751,6 +780,7 @@ registerTool({
 	}),
 	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
 	minLevel = VIEW,
+	covers = { { "Rights", "R" } },
 	handler = function(args, rights)
 		local command = trim(args.command or "")
 		if command == "" then return nil, "Leerer Befehl." end
@@ -770,6 +800,514 @@ registerTool({
 	end,
 })
 
+-- ================================================================ Lese-Helfer fuer die strukturierten Tools (0.3.0)
+-- Alle Zugriffe laufen ueber try()/hGet(): fehlende Eigenschaften oder Objekte ergeben nil statt Fehler.
+-- Eigenschaftsnamen am 13.12.2026 per Get() in der laufenden Show 2.5.0.3 geprueft.
+
+-- Get()-Wert lesbar machen: Handles -> Name, "" -> nil
+local function val(h, prop)
+	local v = hGet(h, prop)
+	if v == nil then return nil end
+	if type(v) == "userdata" then
+		local n = hName(v)
+		return n ~= nil and tostring(n) or tostring(v)
+	end
+	local s = tostring(v)
+	if s == "" then return nil end
+	return s
+end
+
+-- wie val(), aber Zahlen als Zahl (Zeiten wie "0.0"); Texte wie "CueTiming" bleiben Text
+local function nval(h, prop)
+	local s = val(h, prop)
+	local n = s and tonumber(s)
+	if n ~= nil then return n end
+	return s
+end
+
+local function bval(h, prop)
+	local s = val(h, prop)
+	if s == nil then return nil end
+	local l = s:lower()
+	if l == "true" or l == "1" or l == "yes" or l == "on" then return true end
+	if l == "false" or l == "0" or l == "no" or l == "off" then return false end
+	return s
+end
+
+local function propsOf(h, list, conv)
+	local p = obj()
+	for _, k in ipairs(list) do
+		if not isSecretProperty(k) then p[k] = (conv or val)(h, k) end
+	end
+	return p
+end
+
+local function childByName(h, name)
+	if not h or name == nil then return nil end
+	local want = tostring(name):lower()
+	for i = 1, hCount(h) do
+		local c = hPtr(h, i)
+		local nm = c and hName(c)
+		if nm and tostring(nm):lower() == want then return c end
+	end
+	return nil
+end
+
+-- Kind mit Eigenschaft No == no; Pools haben meist Slot == No, daher zuerst dort schauen
+local function childByNo(h, no)
+	if not h or no == nil then return nil end
+	local c = hPtr(h, no)
+	if c and tonumber(hGet(c, "No")) == no then return c end
+	for i = 1, hCount(h) do
+		c = hPtr(h, i)
+		if c and tonumber(hGet(c, "No")) == no then return c end
+	end
+	return nil
+end
+
+local function childByPath(h, path)
+	for seg in tostring(path):gmatch("[^/]+") do
+		h = childByName(h, seg)
+		if not h then return nil end
+	end
+	return h
+end
+
+-- Nummer oder Name
+local function childByRef(h, ref)
+	local n = tonumber(ref)
+	if n then
+		local c = childByNo(h, math.floor(n))
+		if c then return c end
+	end
+	return childByName(h, ref)
+end
+
+local function hNo(h, fallback)
+	return tonumber(hGet(h, "No")) or fallback
+end
+
+local function hActive(h)
+	return try(function() return h:HasActivePlayback() end)   -- lua_object_hasactiveplayback
+end
+
+-- Liste belegter/leerer Slots kompakt als Bereiche, z. B. {"3-50","52-1000"}
+local function addRange(ranges, a, b)
+	ranges[#ranges + 1] = (a == b) and tostring(a) or (a .. "-" .. b)
+end
+
+-- ================================================================ ma3_list_pool
+-- Handbuch: pools, cue_sequence (Sequenzen), group, macros, presets (Preset-Pools 1-9, 21-25),
+-- worlds, filter, matricks, timecode, executor (Pages), view_pool, appear, user_management.
+-- Ort im Objektbaum, Stand 2.5.0.3 (geprueft mit ma3_get_object):
+--   DataPool()            Worlds, Filters, Shapes, PresetPools, Groups, Sequences, Plugins, Macros, Quickeys,
+--                         MAtricks, Configurations, Pages, Layouts, Timecodes, Timers, GeneratorTypes
+--   CurrentProfile()      Views, Cameras, ScreenConfigurations
+--   ShowData()            Appearances, Tags, Meshes, Users, UserProfiles, LivePatch/FixtureTypes
+local POOL_DEFS = {
+	{ key = "Sequences",      base = "datapool", path = "Sequences" },
+	{ key = "Groups",         base = "datapool", path = "Groups" },
+	{ key = "Macros",         base = "datapool", path = "Macros" },
+	{ key = "Plugins",        base = "datapool", path = "Plugins" },
+	{ key = "Worlds",         base = "datapool", path = "Worlds" },
+	{ key = "Filters",        base = "datapool", path = "Filters" },
+	{ key = "MAtricks",       base = "datapool", path = "MAtricks" },
+	{ key = "Configurations", base = "datapool", path = "Configurations" },
+	{ key = "Pages",          base = "datapool", path = "Pages" },
+	{ key = "Layouts",        base = "datapool", path = "Layouts" },
+	{ key = "Timecodes",      base = "datapool", path = "Timecodes" },
+	{ key = "Timers",         base = "datapool", path = "Timers" },
+	{ key = "Quickeys",       base = "datapool", path = "Quickeys" },
+	{ key = "Shapes",         base = "datapool", path = "Shapes" },
+	{ key = "GeneratorTypes", base = "datapool", path = "GeneratorTypes" },
+	{ key = "PresetPools",    base = "datapool", path = "PresetPools" },
+	{ key = "Views",          base = "profile",  path = "Views" },
+	{ key = "Cameras",        base = "profile",  path = "Cameras" },
+	{ key = "ScreenConfigurations", base = "profile", path = "ScreenConfigurations" },
+	{ key = "Appearances",    base = "showdata", path = "Appearances" },
+	{ key = "Tags",           base = "showdata", path = "Tags" },
+	{ key = "Meshes",         base = "showdata", path = "Meshes" },
+	{ key = "Users",          base = "showdata", path = "Users",    extra = { "Rights", "Profile" } },
+	{ key = "UserProfiles",   base = "showdata", path = "UserProfiles" },
+	{ key = "FixtureTypes",   base = "showdata", path = "LivePatch/FixtureTypes" },
+}
+local POOL_BY_KEY = {}
+for _, d in ipairs(POOL_DEFS) do POOL_BY_KEY[d.key:lower()] = d end
+
+local function poolNames()
+	local t = {}
+	for _, d in ipairs(POOL_DEFS) do t[#t + 1] = d.key end
+	t[#t + 1] = "Presets/<Nr. oder Name>"
+	return table.concat(t, ", ")
+end
+
+-- gibt (handle, Bezeichnung, Zusatz-Eigenschaften) oder (nil, Fehlermeldung) zurueck
+local function resolvePool(name)
+	name = trim(name or "")
+	local presetRef = name:match("^[Pp]resets?%s*[/.%s]%s*(.+)$")
+	if presetRef then
+		local pools = childByName(try(DataPool), "PresetPools")
+		local p = pools and childByRef(pools, trim(presetRef))
+		if not p then return nil, "Preset-Pool nicht gefunden: " .. presetRef .. " (siehe ma3_list_pool pool='PresetPools')" end
+		return p, "Presets/" .. tostring(hNo(p, presetRef)) .. " (" .. tostring(hName(p)) .. ")", { "PresetMode" }
+	end
+	local d = POOL_BY_KEY[name:lower()]
+	if not d then return nil, "Unbekannter Pool '" .. name .. "'. Moeglich: " .. poolNames() end
+	local base
+	if d.base == "datapool" then base = try(DataPool)
+	elseif d.base == "profile" then base = try(CurrentProfile)
+	else base = try(ShowData) end
+	local h = base and childByPath(base, d.path)
+	if not h then return nil, "Pool '" .. d.key .. "' ist in dieser Show/Version nicht vorhanden." end
+	return h, d.key, d.extra
+end
+
+registerTool({
+	name = "ma3_list_pool",
+	title = "Pool auflisten",
+	description = "Listet die belegten Eintraege eines Pools mit Nummer, Name, Notiz, Appearance, Lock und Anzahl "
+		.. "Unterobjekte (nur lesend). Pools: " .. poolNames() .. ". Preset-Pools z. B. 'Presets/4' oder 'Presets/Color' "
+		.. "(Liste mit pool='PresetPools'). Mit from/to wird nach Nummer gefiltert; bei mehr als 'limit' Treffern "
+		.. "ist truncated=true und next_from die naechste Startnummer.",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			pool = obj({ type = "string", description = "Pool-Name, z. B. 'Sequences', 'Macros', 'Presets/4'" }),
+			from = obj({ type = "integer", minimum = 0, description = "Kleinste Nummer (Standard: alle)" }),
+			to = obj({ type = "integer", minimum = 0, description = "Groesste Nummer (Standard: alle)" }),
+			limit = obj({ type = "integer", minimum = 1, maximum = 1000, default = 200, description = "Maximale Zahl Eintraege" }),
+			include_empty = obj({ type = "boolean", default = false,
+				description = "Zusaetzlich die leeren Slots im Bereich als kompakte Bereiche liefern (empty_ranges)" }),
+		}),
+		required = arr({ "pool" }),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = {
+		{ "Sequence", "R" }, { "Preset", "R" }, { "Group", "R" }, { "Macro", "R" }, { "Plugin", "R" },
+		{ "Executor", "R" }, { "World/Filter", "R" }, { "MAtricks", "R" }, { "Timecode", "R" }, { "Timer", "R" },
+		{ "View/Layout", "R" }, { "Appearance", "R" }, { "User", "R" }, { "FixtureType", "R" },
+	},
+	handler = function(args)
+		local pool, label, extra = resolvePool(args.pool)
+		if not pool then return nil, label end
+		local from, to = args.from, args.to
+		local limit = args.limit or 200
+		local count = hCount(pool)
+		local entries, ranges = arr(), arr()
+		local emptyStart, truncated, nextFrom = nil, false, nil
+		for i = 1, count do
+			local c = hPtr(pool, i)
+			local no = c and hNo(c, i) or i
+			local inRange = (from == nil or no >= from) and (to == nil or no <= to)
+			if not c then
+				if inRange and args.include_empty and not truncated then emptyStart = emptyStart or no end
+			else
+				if emptyStart then addRange(ranges, emptyStart, math.min(no - 1, to or (no - 1))); emptyStart = nil end
+				if inRange then
+					if #entries >= limit then
+						truncated, nextFrom = true, no
+						break
+					end
+					local e = obj({
+						no = no,
+						name = hName(c) and tostring(hName(c)) or nil,
+						class = hClass(c),
+						note = val(c, "Note"),
+						appearance = val(c, "Appearance"),
+						lock = val(c, "Lock"),
+						children = hCount(c),
+					})
+					if extra then
+						for _, k in ipairs(extra) do e[k:lower()] = val(c, k) end
+					end
+					entries[#entries + 1] = e
+				end
+			end
+		end
+		if emptyStart and not truncated then addRange(ranges, emptyStart, to and math.min(to, count) or count) end
+		local result = obj({
+			pool = label,
+			addr = hAddr(pool),
+			slots = count,
+			returned = #entries,
+			truncated = truncated,
+			next_from = nextFrom,
+			entries = entries,
+		})
+		if args.include_empty then result.empty_ranges = ranges end
+		return result
+	end,
+})
+
+-- ================================================================ ma3_get_sequence
+-- Handbuch: cue_sequence, cue_sequence_settings (Sequenz-Eigenschaften), cue_timing (Cue-Zeiten),
+-- cue_playback (Trigger), cue_mib, lua_object_hasactiveplayback.
+-- Cue-Nummern stehen in "No" mal 1000 (Cue 1 = 1000, Cue 1.5 = 1500); OffCue hat keine No, CueZero No 0.
+local SEQ_PROPS = { "Tracking", "WrapAround", "AutoStart", "AutoStop", "AutoFix", "SoftLTP", "Priority",
+	"RestartMode", "XFadeMode", "SwapProtect", "KillProtect", "IncludeLinkLastGo", "UseExecutorTime",
+	"OffwhenOverridden", "MasterGoMode", "SpeedMaster", "RateMaster", "PreferCueAppearance" }
+local CUE_PROPS = { "TrigType", "TrigTime", "Release", "Assert" }
+local PART_TIME_PROPS = { "CueInFade", "CueOutFade", "CueInDelay", "CueOutDelay", "SnapDelay", "Duration" }
+local PART_OTHER_PROPS = { "Command", "Mode", "Sync", "Morph", "Trigger" }
+
+local function cueNumber(c)
+	local raw = tonumber(hGet(c, "No"))
+	if raw == nil then return nil end
+	return raw / 1000
+end
+
+local function cueRef(c)
+	if type(c) ~= "userdata" then return nil end
+	return obj({ number = cueNumber(c), name = hName(c) and tostring(hName(c)) or nil })
+end
+
+local function findSequence(ref)
+	local pool = childByName(try(DataPool), "Sequences")
+	if not pool then return nil, "Sequenz-Pool nicht gefunden." end
+	local s = childByRef(pool, ref)
+	if not s then return nil, "Sequenz nicht gefunden: " .. tostring(ref) end
+	return s
+end
+
+registerTool({
+	name = "ma3_get_sequence",
+	title = "Sequenz lesen",
+	description = "Liest eine Sequenz (nur lesend): Einstellungen (Tracking, WrapAround, Priority, RestartMode ...), "
+		.. "ob sie gerade laeuft, die aktuelle Cue und alle Cues mit Nummer, Name, Trigger (TrigType/TrigTime), "
+		.. "Zeiten (CueInFade, CueOutFade, CueInDelay, CueOutDelay, SnapDelay) und Cue-Command je Part. "
+		.. "Zeiten sind Sekunden; 'CueTiming' heisst: wie die In-Zeit.",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			sequence = obj({ type = arr({ "integer", "string" }), description = "Sequenz-Nummer oder -Name" }),
+			max_cues = obj({ type = "integer", minimum = 1, maximum = 2000, default = 300, description = "Maximale Zahl Cues" }),
+			include_parts = obj({ type = "boolean", default = true, description = "Parts einzeln liefern (sonst nur Part 0 als Cue-Zeiten)" }),
+			include_special = obj({ type = "boolean", default = false, description = "Auch OffCue und CueZero liefern" }),
+		}),
+		required = arr({ "sequence" }),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "Sequence", "R" }, { "Cue", "R" }, { "Playback", "R" } },
+	handler = function(args)
+		local seq, err = findSequence(args.sequence)
+		if not seq then return nil, err end
+		local maxCues = args.max_cues or 300
+		local withParts = args.include_parts ~= false
+		local cues, truncated = arr(), false
+		for i = 1, hCount(seq) do
+			local c = hPtr(seq, i)
+			if c and hClass(c) == "Cue" then
+				local number = cueNumber(c)
+				local nm = hName(c) and tostring(hName(c)) or nil
+				local special = (number == nil and "OffCue") or (number == 0 and "CueZero") or nil
+				if not special or args.include_special then
+					if #cues >= maxCues then truncated = true break end
+					local cue = obj({ number = number, name = nm, special = special })
+					for _, k in ipairs(CUE_PROPS) do
+						if k == "Release" then cue[k] = bval(c, k) else cue[k] = nval(c, k) end
+					end
+					local parts = arr()
+					for j = 1, hCount(c) do
+						local p = hPtr(c, j)
+						if p and hClass(p) == "Part" then
+							local part = obj({ part = tonumber(val(p, "Part")) or (j - 1), name = hName(p) and tostring(hName(p)) or nil })
+							for _, k in ipairs(PART_TIME_PROPS) do part[k] = nval(p, k) end
+							for _, k in ipairs(PART_OTHER_PROPS) do part[k] = nval(p, k) end
+							parts[#parts + 1] = part
+						end
+					end
+					-- Part 0 traegt die Cue-Zeiten; ohne include_parts nur diese Werte uebernehmen
+					local p0 = parts[1]
+					if p0 then
+						for _, k in ipairs(PART_TIME_PROPS) do cue[k] = p0[k] end
+						cue.Command = p0.Command
+					end
+					cue.part_count = #parts
+					if withParts and #parts > 1 then cue.parts = parts end
+					cues[#cues + 1] = cue
+				end
+			end
+		end
+		local current = hGet(seq, "CurrentCue")
+		return obj({
+			no = hNo(seq),
+			name = hName(seq) and tostring(hName(seq)) or nil,
+			addr = hAddr(seq),
+			note = val(seq, "Note"),
+			active = hActive(seq),
+			current_cue = cueRef(current) or (current ~= nil and tostring(current) ~= "" and tostring(current)) or nil,
+			settings = propsOf(seq, SEQ_PROPS, bval),
+			cue_count = #cues,
+			truncated = truncated,
+			cues = cues,
+		})
+	end,
+})
+
+-- ================================================================ ma3_get_patch
+-- Handbuch: patch, patch_add_fixtures, fixture_id_types (FID/CID), dmx_universes.
+-- Fixtures liegen unter ShowData/LivePatch/Stages/<Stage>/Fixtures, verschachtelt: Gruppierungs-Fixtures
+-- (z. B. "MA StartShow 1") enthalten die eigentlichen Fixtures, diese ggf. Sub-Fixtures (Zellen).
+-- "Patch" ist "Universum.Adresse", z. B. "3.001".
+local function idOrNil(s)
+	if s == nil or s == "None" or s == "" then return nil end
+	return tonumber(s) or s
+end
+
+registerTool({
+	name = "ma3_get_patch",
+	title = "Patch lesen",
+	description = "Listet die gepatchten Fixtures (nur lesend) mit FID/CID, ID-Typ, Name, Fixture-Typ, Mode, "
+		.. "DMX-Adresse (Universum.Adresse), Stage und uebergeordnetem Fixture. Sub-Fixtures (z. B. Zellen) ohne eigene "
+		.. "ID werden nur gezaehlt, ausser include_subfixtures=true. Filter: from/to (FID), filter (Text in Name, Typ oder Mode).",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			from = obj({ type = "integer", minimum = 0, description = "Kleinste FID" }),
+			to = obj({ type = "integer", minimum = 0, description = "Groesste FID" }),
+			filter = obj({ type = "string", description = "Text, der in Name, Fixture-Typ oder Mode vorkommen muss (Gross/Klein egal)" }),
+			include_subfixtures = obj({ type = "boolean", default = false, description = "Sub-Fixtures ohne eigene ID einzeln liefern" }),
+			limit = obj({ type = "integer", minimum = 1, maximum = 5000, default = 500, description = "Maximale Zahl Fixtures" }),
+		}),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "Patch/Fixture", "R" } },
+	handler = function(args)
+		local stages = childByPath(try(ShowData), "LivePatch/Stages")
+		if not stages then return nil, "ShowData/LivePatch/Stages nicht gefunden." end
+		local limit = args.limit or 500
+		local filter = args.filter and trim(args.filter):lower() or nil
+		if filter == "" then filter = nil end
+		local list, truncated, visited, total = arr(), false, 0, 0
+		local function walk(h, stageName, parent, depth)
+			for i = 1, hCount(h) do
+				if truncated or visited > 50000 then truncated = true return end
+				local f = hPtr(h, i)
+				if f and hClass(f) == "Fixture" then
+					visited = visited + 1
+					local fid, cid = idOrNil(val(f, "FID")), idOrNil(val(f, "CID"))
+					local name = hName(f) and tostring(hName(f)) or nil
+					local isSub = (fid == nil and cid == nil)
+					local patch = val(f, "Patch")
+					local entry = nil
+					if not isSub or args.include_subfixtures then
+						total = total + 1
+						local ftype, mode = val(f, "FixtureType"), val(f, "Mode")
+						local ok = true
+						if args.from and (type(fid) ~= "number" or fid < args.from) then ok = false end
+						if args.to and (type(fid) ~= "number" or fid > args.to) then ok = false end
+						if ok and filter then
+							local hay = ((name or "") .. "\n" .. (ftype or "") .. "\n" .. (mode or "")):lower()
+							ok = hay:find(filter, 1, true) ~= nil
+						end
+						if ok then
+							if #list >= limit then truncated = true return end
+							local uni, adr = nil, nil
+							if patch then
+								local u, a = patch:match("^(%d+)%.(%d+)$")
+								uni, adr = tonumber(u), tonumber(a)
+							end
+							entry = obj({
+								fid = fid, cid = cid, id_type = val(f, "IDType"), name = name,
+								fixture_type = ftype, mode = mode, patch = patch, universe = uni, address = adr,
+								stage = stageName, parent = parent, sub_fixture = isSub or nil,
+								children = hCount(f),
+							})
+							list[#list + 1] = entry
+						end
+					end
+					if hCount(f) > 0 and depth < 8 then
+						local label = fid and ("FID " .. tostring(fid)) or (cid and ("CID " .. tostring(cid))) or name
+						walk(f, stageName, label, depth + 1)
+					end
+				end
+			end
+		end
+		for s = 1, hCount(stages) do
+			local st = hPtr(stages, s)
+			local fx = st and childByName(st, "Fixtures")
+			if fx then walk(fx, hName(st) and tostring(hName(st)) or ("Stage " .. s), nil, 0) end
+			if truncated then break end
+		end
+		return obj({ returned = #list, truncated = truncated, fixtures = list })
+	end,
+})
+
+-- ================================================================ ma3_playback_state
+-- Handbuch: executor, executor_assign, executor_running_playbacks, lua_objectfree_currentexecpage,
+-- lua_object_getfadertext (Token FaderMaster ...), lua_object_hasactiveplayback, lua_objectfree_selectedsequence.
+-- Executors liegen unter DataPool/Pages/<Page>; "No" ist die Executor-Nummer (z. B. 101, 201).
+-- Executor-Eigenschaften: Object (zugewiesenes Objekt), Fader, Key, Width, Height.
+registerTool({
+	name = "ma3_playback_state",
+	title = "Playback-Zustand",
+	description = "Zeigt die Executors einer Page (Standard: aktuelle Page des Users) mit zugewiesenem Objekt, "
+		.. "Fader-/Tasten-Funktion, ob das Objekt gerade laeuft, aktueller Cue und Master-Faderwert (nur lesend). "
+		.. "Liefert ausserdem die selektierte Sequenz.",
+	inputSchema = obj({
+		type = "object",
+		properties = obj({
+			page = obj({ type = "integer", minimum = 1, description = "Page-Nummer (Standard: aktuelle Page)" }),
+			only_assigned = obj({ type = "boolean", default = true, description = "Nur Executors mit zugewiesenem Objekt" }),
+		}),
+		additionalProperties = false,
+	}),
+	annotations = obj({ readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = VIEW,
+	covers = { { "Executor", "R" }, { "Playback", "R" } },
+	handler = function(args)
+		local page
+		if args.page then
+			page = childByNo(childByName(try(DataPool), "Pages"), args.page)
+			if not page then return nil, "Page " .. args.page .. " gibt es nicht." end
+		else
+			page = try(CurrentExecPage)
+			if not page then return nil, "Aktuelle Page nicht ermittelbar (CurrentExecPage)." end
+		end
+		local onlyAssigned = args.only_assigned ~= false
+		local execs = arr()
+		for i = 1, hCount(page) do
+			local e = hPtr(page, i)
+			if e and hClass(e) == "Executor" then
+				local o = hGet(e, "Object")
+				local hasObj = type(o) == "userdata"
+				if hasObj or not onlyAssigned then
+					local entry = obj({
+						no = hNo(e, i),
+						name = hName(e) and tostring(hName(e)) or nil,
+						fader = val(e, "Fader"),
+						key = val(e, "Key"),
+						width = tonumber(val(e, "Width")),
+					})
+					if hasObj then
+						local cls = hClass(o)
+						entry.object = obj({ class = cls, no = hNo(o), name = hName(o) and tostring(hName(o)) or nil, addr = hAddr(o) })
+						entry.active = hActive(o)
+						entry.fader_master = try(function() return o:GetFaderText({ token = "FaderMaster" }) end)
+						if cls == "Sequence" then entry.current_cue = cueRef(hGet(o, "CurrentCue")) end
+					elseif o ~= nil and tostring(o) ~= "" then
+						entry.object = obj({ text = tostring(o) })
+					end
+					execs[#execs + 1] = entry
+				end
+			end
+		end
+		local sel = try(SelectedSequence)
+		return obj({
+			page = obj({ no = hNo(page), name = hName(page) and tostring(hName(page)) or nil, current = args.page == nil }),
+			selected_sequence = sel and obj({ no = hNo(sel), name = hName(sel) and tostring(hName(sel)) or nil,
+				active = hActive(sel), current_cue = cueRef(hGet(sel, "CurrentCue")) }) or nil,
+			executors = execs,
+		})
+	end,
+})
+
 local function toolDescription(t)
 	return t.description .. " Mindest-Rechtestufe: " .. (t.levelText or levelName(t.minLevel or ADMIN)) .. "."
 end
@@ -783,6 +1321,184 @@ local function toolsListResult()
 		})
 	end
 	return obj({ tools = list })
+end
+
+-- ================================================================ CRUD-Abdeckung (GET /coverage, /coverage.json)
+-- Wird aus der Tool-Tabelle erzeugt: jedes Tool traegt in "covers" die Bereiche und Operationen (C/R/U/D),
+-- die es mit strukturiertem Ergebnis abdeckt. AREAS ist die Gesamtliste aller Bereiche, auch der noch nicht
+-- abgedeckten, damit Luecken sichtbar sind. GENERIC zeigt, was nur ueber die generischen Tools geht:
+-- ma3_command (Befehlszeile, Rueckmeldung nur OK/Fehler) bzw. ma3_get_object (roher Objektbaum).
+-- Mindeststufen fuer ma3_command aus der Tabelle KW (oben).
+local AREAS = {
+	{ id = "Sequence",      label = "Sequenzen",                    cmd = "CUD", tree = true, lvl = "Program" },
+	{ id = "Cue",           label = "Cues",                         cmd = "CUD", tree = true, lvl = "Program" },
+	{ id = "Playback",      label = "Playback (Go, Off, laufend?)", cmd = "U",   tree = true, lvl = "Playback" },
+	{ id = "Executor",      label = "Executors & Pages",            cmd = "CUD", tree = true, lvl = "Program" },
+	{ id = "Preset",        label = "Presets",                      cmd = "CUD", tree = true, lvl = "Presets/Program" },
+	{ id = "Group",         label = "Gruppen",                      cmd = "CUD", tree = true, lvl = "Program" },
+	{ id = "Macro",         label = "Makros",                       cmd = "CUD", tree = true, lvl = "Program (Ausfuehren: Admin)" },
+	{ id = "Programmer",    label = "Programmer & Selection",       cmd = "UD",  tree = false, lvl = "Program" },
+	{ id = "Patch/Fixture", label = "Patch & Fixtures",             cmd = "CUD", tree = true, lvl = "Setup" },
+	{ id = "FixtureType",   label = "Fixture-Typen",                cmd = "CUD", tree = true, lvl = "Setup" },
+	{ id = "DMX",           label = "DMX-Ausgang",                  cmd = "",    tree = false },
+	{ id = "Timecode",      label = "Timecode",                     cmd = "CUD", tree = true, lvl = "Program" },
+	{ id = "Timer",         label = "Timer",                        cmd = "CUD", tree = true, lvl = "Program" },
+	{ id = "World/Filter",  label = "Worlds & Filter",              cmd = "CUD", tree = true, lvl = "Program" },
+	{ id = "MAtricks",      label = "MAtricks",                     cmd = "CUD", tree = true, lvl = "Program" },
+	{ id = "View/Layout",   label = "Views & Layouts",              cmd = "CUD", tree = true, lvl = "Program" },
+	{ id = "Appearance",    label = "Appearances",                  cmd = "CUD", tree = true, lvl = "Program" },
+	{ id = "Plugin",        label = "Plugins",                      cmd = "CUD", tree = true, lvl = "Admin" },
+	{ id = "User",          label = "User & Profile",               cmd = "CUD", tree = true, lvl = "Admin" },
+	{ id = "Showfile",      label = "Showfile",                     cmd = "CU",  tree = false, lvl = "Admin" },
+	{ id = "System",        label = "System (Version, Host)",       cmd = "",    tree = true },
+	{ id = "Rights",        label = "MCP-Rechte & Befehlspruefung", cmd = "",    tree = false },
+}
+local OPS = { "C", "R", "U", "D" }
+local OP_TEXT = { C = "Create", R = "Read", U = "Update", D = "Delete" }
+
+local function coverageData()
+	local areas = {}
+	local byId = {}
+	for _, a in ipairs(AREAS) do
+		local row = { area = a, cells = {} }
+		for _, op in ipairs(OPS) do
+			local g = {}
+			if a.cmd:find(op, 1, true) then g[#g + 1] = "ma3_command" end
+			if op == "R" and a.tree then g[#g + 1] = "ma3_get_object" end
+			row.cells[op] = { tools = {}, generic = g }
+		end
+		areas[#areas + 1] = row
+		byId[a.id] = row
+	end
+	local tools = {}
+	for _, t in ipairs(TOOLS) do
+		local opsSet, list = {}, {}
+		for _, c in ipairs(t.covers or {}) do
+			local row = byId[c[1]]
+			if row then
+				for op in tostring(c[2]):gmatch("[CRUD]") do
+					local cell = row.cells[op]
+					cell.tools[#cell.tools + 1] = t.name
+					opsSet[op] = true
+				end
+			else
+				log("covers von %s nennt unbekannten Bereich %s", t.name, tostring(c[1]))
+			end
+			list[#list + 1] = { area = c[1], ops = c[2] }
+		end
+		local ops = ""
+		for _, op in ipairs(OPS) do if opsSet[op] then ops = ops .. op end end
+		tools[#tools + 1] = { tool = t, ops = ops, covers = list }
+	end
+	return areas, tools
+end
+
+local function coverageJson()
+	local areas, tools = coverageData()
+	local outAreas, outTools = arr(), arr()
+	for _, row in ipairs(areas) do
+		local ops = obj()
+		for _, op in ipairs(OPS) do
+			local c = row.cells[op]
+			ops[op] = obj({ tools = arr(c.tools), generic = arr(c.generic),
+				status = (#c.tools > 0 and "tool") or (#c.generic > 0 and "generic") or "none" })
+		end
+		outAreas[#outAreas + 1] = obj({ id = row.area.id, label = row.area.label, command_level = row.area.lvl, ops = ops })
+	end
+	for _, t in ipairs(tools) do
+		local cv = arr()
+		for _, c in ipairs(t.covers) do cv[#cv + 1] = obj({ area = c.area, ops = c.ops }) end
+		outTools[#outTools + 1] = obj({ name = t.tool.name, title = t.tool.title,
+			min_level = t.tool.levelText or levelName(t.tool.minLevel or ADMIN), ops = t.ops, covers = cv,
+			generic = t.tool.generic or nil })
+	end
+	return obj({ server = SERVER_NAME, version = SERVER_VERSION, ma3 = try(Version),
+		generated = os.date("%Y-%m-%d %H:%M:%S"), areas = outAreas, tools = outTools })
+end
+
+local function esc(s)
+	return (tostring(s or ""):gsub("[&<>\"]", { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;" }))
+end
+
+local COVERAGE_CSS = [==[
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--muted:#5b6475;--line:#dde1e8;--accent:#2557d6;
+--ok:#1f7a4d;--okbg:#e3f4ea;--gen:#7a5600;--genbg:#fbf0d9;--none:#8a93a3;--nonebg:#f1f2f5}
+@media (prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1d2128;--fg:#e6e8ec;--muted:#9aa3b2;--line:#2e343e;--accent:#7aa2ff;
+--ok:#5cc38f;--okbg:#1c3327;--gen:#e5b04f;--genbg:#3a2f18;--none:#6b7383;--nonebg:#20242b}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 system-ui,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg)}
+main{max-width:1150px;margin:0 auto;padding:28px 20px 60px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:30px 0 8px}
+a{color:var(--accent)}.muted{color:var(--muted)}code{font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
+.wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line)}
+th,td{padding:7px 9px;border:1px solid var(--line);text-align:left;vertical-align:top}th{background:var(--bg);color:var(--muted);font-size:12.5px}
+td.op{width:17%}.ok{background:var(--okbg);color:var(--ok)}.ok code{color:var(--ok);font-weight:600}
+.gen{color:var(--gen);background:repeating-linear-gradient(135deg,var(--genbg) 0 8px,transparent 8px 14px)}
+.none{background:var(--nonebg);color:var(--none);text-align:center}
+.legend{display:flex;flex-wrap:wrap;gap:8px 16px;margin:12px 0}.legend span.sw{display:inline-block;width:28px;height:14px;border:1px solid var(--line);vertical-align:-2px;margin-right:6px}
+.stat{display:flex;gap:12px;flex-wrap:wrap;margin:10px 0}.stat div{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 14px}
+.stat b{font-size:20px;display:block}
+]==]
+
+local function coverageHtml()
+	local areas, tools = coverageData()
+	local out = {}
+	local function w(s) out[#out + 1] = s end
+	local cnt = { tool = 0, generic = 0, none = 0 }
+	for _, row in ipairs(areas) do
+		for _, op in ipairs(OPS) do
+			local c = row.cells[op]
+			if #c.tools > 0 then cnt.tool = cnt.tool + 1 elseif #c.generic > 0 then cnt.generic = cnt.generic + 1 else cnt.none = cnt.none + 1 end
+		end
+	end
+	w('<!DOCTYPE html>\n<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">')
+	w('<title>grandMA3 MCP &ndash; CRUD-Abdeckung</title><style>' .. COVERAGE_CSS .. '</style></head><body><main>')
+	w('<h1>grandMA3 MCP &ndash; CRUD-Abdeckung</h1>')
+	w('<div class="muted">' .. esc(SERVER_NAME) .. ' ' .. esc(SERVER_VERSION) .. ' &middot; grandMA3 ' .. esc(try(Version) or "?")
+		.. ' &middot; erzeugt ' .. esc(os.date("%Y-%m-%d %H:%M:%S")) .. ' &middot; ' .. #TOOLS .. ' Tools &middot; '
+		.. '<a href="/">&Uuml;bersicht</a> &middot; <a href="/coverage.json">coverage.json</a></div>')
+	w('<div class="stat"><div><b>' .. cnt.tool .. '</b>Zellen mit eigenem Tool</div><div><b>' .. cnt.generic
+		.. '</b>nur generisch&nbsp;&sup1;</div><div><b>' .. cnt.none .. '</b>nicht abgedeckt</div></div>')
+	w('<div class="legend"><span><span class="sw ok"></span>eigenes Tool mit strukturiertem Ergebnis</span>'
+		.. '<span><span class="sw gen"></span>nur &uuml;ber generische Tools&nbsp;&sup1;</span>'
+		.. '<span><span class="sw none"></span>nicht m&ouml;glich / noch nicht abgedeckt</span></div>')
+	w('<h2>Bereiche</h2><div class="wrap"><table><thead><tr><th>Bereich</th>')
+	for _, op in ipairs(OPS) do w('<th>' .. op .. ' &ndash; ' .. OP_TEXT[op] .. '</th>') end
+	w('<th>Stufe f&uuml;r &Auml;nderungen per Befehl</th></tr></thead><tbody>')
+	for _, row in ipairs(areas) do
+		w('<tr><td><b>' .. esc(row.area.label) .. '</b><br><span class="muted"><code>' .. esc(row.area.id) .. '</code></span></td>')
+		for _, op in ipairs(OPS) do
+			local c = row.cells[op]
+			if #c.tools > 0 then
+				local names = {}
+				for _, n in ipairs(c.tools) do names[#names + 1] = '<code>' .. esc(n) .. '</code>' end
+				w('<td class="op ok">' .. table.concat(names, '<br>') .. '</td>')
+			elseif #c.generic > 0 then
+				local names = {}
+				for _, n in ipairs(c.generic) do names[#names + 1] = '<code>' .. esc(n) .. '</code>&nbsp;&sup1;' end
+				w('<td class="op gen">' .. table.concat(names, '<br>') .. '</td>')
+			else
+				w('<td class="op none">&ndash;</td>')
+			end
+		end
+		w('<td class="muted">' .. esc(row.area.lvl or "&ndash;"):gsub("&amp;ndash;", "&ndash;") .. '</td></tr>')
+	end
+	w('</tbody></table></div>')
+	w('<p class="muted">&sup1; <code>ma3_command</code> f&uuml;hrt beliebige Befehle der Befehlszeile aus und deckt damit technisch fast alles ab, '
+		.. 'liefert aber nur OK/Fehler zur&uuml;ck (Textausgaben wie <code>List</code> nicht). <code>ma3_get_object</code> liest den rohen '
+		.. 'Objektbaum ohne Aufbereitung. Beide pr&uuml;fen die Rechtestufe des Users &bdquo;MCP&ldquo;; l&ouml;schende Befehle brauchen confirm=true.</p>')
+	w('<h2>Tools</h2><div class="wrap"><table><thead><tr><th>Tool</th><th>Titel</th><th>Mindeststufe</th><th>CRUD</th><th>Bereiche</th></tr></thead><tbody>')
+	for _, t in ipairs(tools) do
+		local cv = {}
+		for _, c in ipairs(t.covers) do cv[#cv + 1] = esc(c.area) .. '&nbsp;(' .. esc(c.ops) .. ')' end
+		local ops = t.ops ~= "" and t.ops or (t.tool.generic and ('generisch: ' .. t.tool.generic) or "&ndash;")
+		w('<tr><td><code>' .. esc(t.tool.name) .. '</code></td><td>' .. esc(t.tool.title) .. '</td><td>'
+			.. esc(t.tool.levelText or levelName(t.tool.minLevel or ADMIN)) .. '</td><td>' .. ops .. '</td><td>'
+			.. (#cv > 0 and table.concat(cv, ', ') or '&ndash;') .. '</td></tr>')
+	end
+	w('</tbody></table></div>')
+	w('<p class="muted">Diese Seite erzeugt das Plugin aus dem Feld <code>covers</code> jedes Tools und der Liste <code>AREAS</code> '
+		.. 'in <code>ma3_mcp.lua</code>. Schnappschuss im Repo: <code>docs/mcp-coverage.html</code> (aktualisieren mit '
+		.. '<code>tools/update-coverage.ps1</code>).</p></main></body></html>')
+	return table.concat(out)
 end
 
 -- ================================================================ Argument-Pruefung (Teilmenge von JSON Schema)
@@ -926,7 +1642,8 @@ local function handleMessage(msg)
 			capabilities = obj({ tools = obj({ listChanged = false }) }),
 			serverInfo = obj({ name = SERVER_NAME, title = SERVER_TITLE, version = SERVER_VERSION }),
 			instructions = "Steuert eine laufende grandMA3-Installation. Mit ma3_info den Zustand pruefen, "
-				.. "mit ma3_get_object Showdaten lesen, mit ma3_command Befehle ausfuehren. "
+				.. "mit ma3_list_pool, ma3_get_sequence, ma3_get_patch und ma3_playback_state Showdaten strukturiert lesen, "
+				.. "mit ma3_get_object den rohen Objektbaum, mit ma3_command Befehle ausfuehren. "
 				.. "Gefaehrliche Befehle brauchen confirm=true; frage vorher den Benutzer.",
 		})), headers
 	elseif msg.method == "ping" then
@@ -1029,7 +1746,7 @@ h3{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute
 <h1 id="title"></h1><div class="muted" id="sub"></div><div class="meta" id="meta"></div>
 <div class="rights" id="rights"></div>
 <div id="tools"></div>
-<p class="muted">Diese Seite wird live aus der Tool-Tabelle des Plugins erzeugt. Maschinenlesbar: <a href="/tools.json">/tools.json</a>. Fuer Entwicklung: <code>npx @modelcontextprotocol/inspector</code>.</p>
+<p class="muted">Diese Seite wird live aus der Tool-Tabelle des Plugins erzeugt. CRUD-Abdeckung: <a href="/coverage">/coverage</a>. Maschinenlesbar: <a href="/tools.json">/tools.json</a>, <a href="/coverage.json">/coverage.json</a>. Fuer Entwicklung: <code>npx @modelcontextprotocol/inspector</code>.</p>
 </main>
 <script id="data" type="application/json">__DATA__</script>
 <script>
@@ -1150,6 +1867,10 @@ local function handleHttp(client, req)
 		return send(client, 200, "text/html; charset=utf-8", overviewHtml())
 	elseif req.path == "/tools.json" and req.method == "GET" then
 		return sendJson(client, 200, toolsListResult())
+	elseif req.path == "/coverage" and req.method == "GET" then
+		return send(client, 200, "text/html; charset=utf-8", coverageHtml())
+	elseif req.path == "/coverage.json" and req.method == "GET" then
+		return sendJson(client, 200, coverageJson())
 	elseif req.path == "/stop" and req.method == "POST" then
 		stopRequested = true
 		return sendJson(client, 200, obj({ ok = true, stopping = true }))
