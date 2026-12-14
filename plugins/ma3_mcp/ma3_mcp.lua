@@ -3000,18 +3000,19 @@ registerTool({
 registerTool({
 	name = "ma3_patch",
 	title = "Patch aendern",
-	description = "Aendert gepatchte Fixtures: action = address (DMX-Adresse setzen, address = 'Universum.Adresse' wie "
-		.. "'2.001'), unpatch (Adresse entfernen, confirm=true), label (name), delete (Fixture loeschen, confirm=true). "
-		.. "fid = Fixture-ID. Neue Fixtures anlegen geht weiterhin im Patch-Menue. Liefert die Fixture vorher und nachher.",
+	description = "Patch bestehender Fixtures: action = address (DMX-Adresse setzen, address = 'Universum.Adresse' wie "
+		.. "'2.001'; Verschieben braucht confirm=true), unpatch (Adresse entfernen, confirm=true), label (name). "
+		.. "Fixtures anlegen/loeschen geht nur im Patch-Menue (ueber die Lua-API in 2.5 nicht zuverlaessig). "
+		.. "Liefert die Fixture vorher und nachher.",
 	inputSchema = writeSchema({
-		action = obj({ type = "string", enum = arr({ "address", "unpatch", "label", "delete" }), description = "Aktion" }),
+		action = obj({ type = "string", enum = arr({ "address", "unpatch", "label" }), description = "Aktion" }),
 		fid = obj({ type = "integer", minimum = 1, description = "Fixture-ID" }),
 		address = obj({ type = "string", description = "DMX-Adresse 'Universum.Adresse', z. B. '2.001'" }),
 		name = obj({ type = "string", description = "Name fuer label" }),
 	}, { "action", "fid" }),
 	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = false }),
 	minLevel = SETUP,
-	covers = { { "Patch/Fixture", "UD" } },
+	covers = { { "Patch/Fixture", "U" } },
 	handler = function(args, rights)
 		local f = findFixture(args.fid)
 		if not f then return nil, "Fixture " .. args.fid .. " nicht gefunden." end
@@ -3032,16 +3033,12 @@ registerTool({
 		elseif args.action == "label" then
 			local n, e = WR.name(args.name); if not n then return nil, e end
 			cmd = "Label " .. addr .. " " .. n
-		else
-			cmd = "Delete " .. addr .. " /NoConfirmation"
-			needConfirm = "loescht die Fixture aus dem Patch"
 		end
 		local info, xerr, data = WR.exec(rights, cmd, { minLevel = SETUP, action = args.action, confirm = args.confirm, needConfirm = needConfirm })
 		if not info then return nil, xerr, data end
 		info.before = before
 		local after = findFixture(args.fid)
 		info.after = rb(after)
-		if args.action == "delete" then info.deleted = after == nil end
 		return info
 	end,
 })
@@ -3126,7 +3123,9 @@ local NOTES = {
 	{ id = "generic", title = "Nur generisch ueber ma3_command",
 		text = "Die Operation geht ueber die Befehlszeile (ma3_command), mit Rechtepruefung und confirm-Schutz. grandMA3 meldet dabei nur OK oder einen Fehler zurueck; ein eigenes Tool mit strukturiertem Ergebnis gibt es dafuer noch nicht." },
 	{ id = "untested_write", title = "Teststand der Schreib-Tools",
-		text = "Alle Aktionen in einer Show-Kopie getestet (siehe docs/test-report.md). Nicht echt getestet: ma3_patch delete (kein Tool zum Neuanlegen von Fixtures) und ma3_save_show (nicht gespeichert). Store View ist gesperrt, weil grandMA3 dabei einen Dialog oeffnet." },
+		text = "Alle Aktionen in einer Show-Kopie getestet (siehe docs/test-report.md). ma3_save_show nur auf Ablehnung getestet (Show nicht gespeichert). Store View ist gesperrt, weil grandMA3 dabei einen Dialog oeffnet." },
+	{ id = "patch_add_delete", title = "Fixtures anlegen/loeschen nur im Patch-Menue",
+		text = "Test 2.5.0.3: AddFixtures ausserhalb des Patch-Menues legt Fixtures ohne Typ/Mode an; 'Delete Fixture n' und Object:Delete entfernen sie nicht. Anlegen und Loeschen deshalb im Patch-Menue; ma3_patch aendert Adresse, Unpatch und Namen." },
 	{ id = "oops", title = "Oops nicht als Tool",
 		text = "Oops/Undo per Lua-Cmd() hatte im Test keine sichtbare Wirkung, und welche Aktion rueckgaengig gemacht wuerde, ist nicht lesbar. Deshalb kein eigenes Tool; ma3_command 'Oops' bleibt moeglich." },
 	{ id = "na", title = "Fachlich nicht vorgesehen",
@@ -3152,6 +3151,7 @@ local NOTE_BY_ID = {}
 for _, n in ipairs(NOTES) do NOTE_BY_ID[n.id] = n end
 local AREA_NOTES = {
 	Programmer = { "programmer_values" }, DMX = { "dmx_granted", "dmx_break" }, User = { "secrets" },
+	["Patch/Fixture"] = { "patch_add_delete" },
 	Plugin = { "secrets" }, System = { "list_output", "undo" },
 }
 local CELL_NOTES = {

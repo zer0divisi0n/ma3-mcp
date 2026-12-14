@@ -40,7 +40,7 @@ Rechte: zuerst User „MCP“ = Playback (alle Tools darüber korrekt abgelehnt)
 | ma3_patch | label | ja | OK, zurückbenannt |
 | | address (mit/ohne confirm), unpatch (+confirm), wieder patchen | ja | OK, Fixture 101 wieder auf 3.001 |
 | | ungültige Adresse, unbekannte FID | ja | abgelehnt |
-| | delete | nein | kein Tool zum Neuanlegen von Fixtures; Löschen einer echten Fixture wäre in der Sitzung nicht umkehrbar |
+| | add (AddFixtures) / delete | ja, verworfen | AddFixtures außerhalb des Patch-Menüs legte Test-Fixtures 9990/9991 **ohne Typ und Mode** an; `Delete Fixture n` („OK“ bzw. „Object not found“) und `Object:Delete` entfernten sie nicht → beide Aktionen wieder entfernt, Anlegen/Löschen nur im Patch-Menü |
 | ma3_save_show | ohne confirm | ja | abgelehnt |
 | | echt speichern | nein | Vorgabe „nie speichern“ |
 

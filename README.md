@@ -50,7 +50,7 @@ Schreib-Tools (ab 0.5.0). Sie bauen den Befehl aus geprüften Parametern (Zahlen
 | `ma3_set_property` | Presets/Program | Eine Eigenschaft eines Pool-Objekts setzen (Set … Property) |
 | `ma3_macro` | Program | Makro mit Befehlszeilen anlegen/ersetzen (führt es nicht aus) |
 | `ma3_assign` | Program | Objekt auf Executor legen, Appearance zuweisen, Zuweisung entfernen |
-| `ma3_patch` | Setup | DMX-Adresse setzen/entfernen, Fixture umbenennen/löschen |
+| `ma3_patch` | Setup | DMX-Adresse setzen/entfernen, Fixture umbenennen (Anlegen/Löschen nur im Patch-Menü) |
 | `ma3_save_show` | Admin | Show unter ihrem Namen speichern (nur mit confirm) |
 
 Bewusst nicht als eigenes Tool: NewShow, LoadShow, Shutdown, Login, Lua, Oops (per Lua ohne sichtbare Wirkung und unvorhersehbar) – nur über `ma3_command` mit `confirm=true` und Admin.
