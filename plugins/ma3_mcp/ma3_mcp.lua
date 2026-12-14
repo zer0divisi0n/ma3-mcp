@@ -3574,6 +3574,7 @@ end
 --   Plugin "MA3 MCP" "net=192.168.1.5" nur diese Adresse
 --   Plugin "MA3 MCP" "local"          zurueck auf 127.0.0.1
 --   Plugin "MA3 MCP" "newtoken"       neues Token erzeugen (alte Clients sind dann ausgesperrt)
+--   Plugin "MA3 MCP" "token"          Adresse, Token und Claude-Code-Befehl als Meldung anzeigen (Server laeuft weiter)
 --   SetGlobalVariable "MA3MCP_BIND" "0.0.0.0" / "MA3MCP_PORT" "8765" / "MA3MCP_ALLOW" "192.168.1.,10.0.0.7"
 -- Token: Datei network.token im Plugin-Ordner (Fallback: globale Variable MA3MCP_TOKEN), wird beim Start im
 -- Netzwerk-Modus in die Command Line History geschrieben. Clients senden "Authorization: Bearer <Token>".
@@ -3687,6 +3688,60 @@ end
 
 -- ================================================================ Uebersichtsseite (GET /)
 
+-- Netzwerk-Anzeige (Token fuer den Nutzer sichtbar machen): nur MessageBox in grandMA3 und Uebersichtsseite, wenn
+-- sie von diesem Rechner (Loopback) aufgerufen wird. Nie ueber ein MCP-Tool, /tools.json oder /coverage.
+local function netAddresses(bind)
+	if bind ~= "0.0.0.0" then return { bind } end
+	local list = {}
+	local okS, socket = pcall(require, "socket")
+	if okS and socket and socket.dns then
+		local okN, name = pcall(socket.dns.gethostname)
+		if okN and name then
+			local okR, _, res = pcall(socket.dns.toip, name)
+			if okR and type(res) == "table" and type(res.ip) == "table" then
+				for _, ip in ipairs(res.ip) do
+					if tostring(ip):match("^%d+%.%d+%.%d+%.%d+$") and not isLoopback(ip) then list[#list + 1] = ip end
+				end
+			end
+		end
+	end
+	if #list == 0 then list[1] = "<IP dieses Rechners>" end
+	return list
+end
+
+local function tokenGrouped(tok)
+	return (tostring(tok or ""):gsub("(%x%x%x%x%x%x%x%x)", "%1-"):gsub("%-$", ""))
+end
+
+local function netClaudeCmd(ip, port, tok)
+	return 'claude mcp add --transport http grandma3 http://' .. ip .. ':' .. port .. '/mcp --header "Authorization: Bearer ' .. tok .. '"'
+end
+
+local function showNetBox(bind, port, tok)
+	local msg
+	if not tok then
+		msg = "Netzwerk-Modus ist aus (Server nur lokal auf 127.0.0.1).\n\nEinschalten: Plugin \"MA3 MCP\" \"net\""
+	else
+		local addrs = netAddresses(bind)
+		local lines = { "Erreichbar unter:" }
+		for _, ip in ipairs(addrs) do lines[#lines + 1] = "  http://" .. ip .. ":" .. port .. "/mcp" end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "Token (Header Authorization: Bearer ...):"
+		lines[#lines + 1] = "  " .. tokenGrouped(tok)
+		lines[#lines + 1] = "  (ohne Bindestriche eingeben)"
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "Claude Code:"
+		lines[#lines + 1] = "  " .. netClaudeCmd(addrs[1], port, tok)
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "Zum Kopieren: Uebersichtsseite http://127.0.0.1:" .. port .. "/ auf diesem Rechner oder Command Line History."
+		lines[#lines + 1] = "Erneut anzeigen: Plugin \"MA3 MCP\" \"token\""
+		msg = table.concat(lines, "\n")
+	end
+	local ok, err = pcall(MessageBox, { title = "MA3 MCP - Netzwerk-Modus", message = msg,
+		commands = { { value = 1, name = "OK" } } })
+	if not ok then log("MessageBox nicht verfuegbar: %s", tostring(err)) end
+end
+
 local OVERVIEW_HTML = [==[<!DOCTYPE html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>grandMA3 MCP Server</title>
@@ -3713,6 +3768,7 @@ h3{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute
 </style></head><body><main>
 <h1 id="title"></h1><div class="muted" id="sub"></div><div class="meta" id="meta"></div>
 <div class="rights" id="rights"></div>
+<div class="rights" id="net" hidden></div>
 <div id="tools"></div>
 <p class="muted">Diese Seite wird live aus der Tool-Tabelle des Plugins erzeugt. CRUD-Abdeckung: <a id="covlink" href="/coverage">/coverage</a>. Maschinenlesbar: <a href="/tools.json">/tools.json</a>, <a href="/coverage.json">/coverage.json</a>. Fuer Entwicklung: <code>npx @modelcontextprotocol/inspector</code>.</p>
 </main>
@@ -3732,6 +3788,25 @@ const meta = document.getElementById('meta');
     $('span', { class: 'muted' }, m.present ? '  (User "' + m.user + '" in der Show)' : '  (kein User "' + m.user + '" in der Show, daher nur lesen)')));
   if (m.hint) r.append($('div', { class: 'muted' }, m.hint));
   r.append($('div', { class: 'muted' }, 'Stufen: View < Playback < Presets < Program < Setup < Admin. Die Stufe wird bei jedem Aufruf neu gelesen.'));
+}
+if (D.net) {
+  const n = document.getElementById('net'), N = D.net; n.hidden = false;
+  const copyBtn = (txt) => { const b = $('button', { type: 'button' }, 'Kopieren'); b.style.margin = '0 0 0 8px'; b.style.padding = '2px 10px';
+    b.onclick = () => navigator.clipboard.writeText(txt).then(() => { b.textContent = 'Kopiert'; setTimeout(() => b.textContent = 'Kopieren', 1500); }); return b; };
+  n.append($('div', {}, 'Netzwerk-Modus: ', $('b', {}, N.mode ? 'an' : 'aus'), $('span', { class: 'muted' }, '  (nur auf diesem Rechner sichtbar)')));
+  if (!N.mode) {
+    n.append($('div', { class: 'muted' }, 'Server lauscht nur auf ' + N.bind + ':' + N.port + '. Einschalten: Plugin "MA3 MCP" "net" (Token wird erzeugt und angezeigt).'));
+  } else {
+    n.append($('div', {}, 'Bind: ', $('code', {}, N.bind + ':' + N.port), N.allow ? $('span', { class: 'muted' }, '  erlaubt: ' + N.allow) : ''));
+    N.urls.forEach(u => n.append($('div', {}, 'URL: ', $('code', {}, u), copyBtn(u))));
+    const tk = $('code', {}, '••••••••••••'); let shown = false;
+    const sb = $('button', { type: 'button' }, 'Anzeigen'); sb.style.margin = '0 0 0 8px'; sb.style.padding = '2px 10px';
+    sb.onclick = () => { shown = !shown; tk.textContent = shown ? N.token : '••••••••••••'; sb.textContent = shown ? 'Verbergen' : 'Anzeigen'; };
+    n.append($('div', {}, 'Token: ', tk, sb, copyBtn(N.token)));
+    if (N.claude) n.append($('label', {}, 'Claude Code'), $('pre', {}, N.claude), copyBtn(N.claude));
+    if (N.bridge) n.append($('label', {}, 'Bridge (stdio)'), $('pre', {}, N.bridge), copyBtn(N.bridge));
+    n.append($('div', { class: 'muted' }, 'Neues Token: Plugin "MA3 MCP" "newtoken". In grandMA3 anzeigen: Plugin "MA3 MCP" "token".'));
+  }
 }
 let rid = 1;
 for (const t of D.tools) {
@@ -3783,8 +3858,20 @@ function openHash() { const el = location.hash && document.getElementById(decode
 window.addEventListener('hashchange', openHash); openHash();
 </script></body></html>]==]
 
-local function overviewHtml(snapshot)
+local function overviewHtml(snapshot, peer)
+	local net
+	-- "dieser Rechner": Loopback oder die eigene Bind-Adresse (TCP-Absender lassen sich nicht faelschen)
+	if not snapshot and peer and (isLoopback(peer) or (NET.mode and peer == NET.bind)) then
+		local port = NET.port or PORT
+		local addrs = NET.mode and netAddresses(NET.bind) or {}
+		net = obj({ mode = NET.mode and true or false, bind = NET.bind or HOST, port = port, allow = NET.allow,
+			urls = (function() local u = arr(); for _, ip in ipairs(addrs) do u[#u + 1] = "http://" .. ip .. ":" .. port .. "/mcp" end return u end)(),
+			token = NET.mode and NET.token or nil,
+			claude = NET.mode and NET.token and netClaudeCmd(addrs[1], port, NET.token) or nil,
+			bridge = NET.mode and NET.token and ("ma3-mcp-bridge -url http://" .. addrs[1] .. ":" .. port .. "/mcp -token " .. NET.token) or nil })
+	end
 	local data = encode(obj({
+		net = net,
 		coverageUrl = snapshot and "mcp-coverage.html" or "/coverage",
 		server = obj({ name = SERVER_NAME, title = SERVER_TITLE, version = SERVER_VERSION }),
 		endpoint = "http://" .. HOST .. ":" .. PORT .. "/mcp",
@@ -3921,7 +4008,7 @@ local function handleHttp(client, req)
 			return send(client, 405, "text/plain", "Nur POST", { Allow = "POST, DELETE" })
 		end
 	elseif req.path == "/" and req.method == "GET" then
-		return send(client, 200, "text/html; charset=utf-8", overviewHtml(req.target:find("snapshot=1", 1, true) ~= nil))
+		return send(client, 200, "text/html; charset=utf-8", overviewHtml(req.target:find("snapshot=1", 1, true) ~= nil, req.peer))
 	elseif req.path == "/tools.json" and req.method == "GET" then
 		return sendJson(client, 200, toolsListResult())
 	elseif req.path == "/coverage" and req.method == "GET" then
@@ -3962,6 +4049,30 @@ local function closeServer()
 end
 
 local function Main(displayHandle, argument)
+	-- importierter Code: zuerst die aktuelle Datei aus dem Plugin-Ordner starten (siehe Hot-Reload)
+	if not loadedFromFile then
+		local fileMain, info = loadPluginFile()
+		if fileMain then
+			log("Starte Code aus %s", tostring(info))
+			return fileMain(displayHandle, argument)
+		end
+		log("Datei nicht geladen (%s), starte importierten Code %s", tostring(info), SERVER_VERSION)
+	end
+	-- "token": Verbindungsdaten anzeigen, laufenden Server nicht anfassen
+	if trim(tostring(argument or "")):lower() == "token" then
+		local bind = gvar("MA3MCP_BIND") or "127.0.0.1"
+		local port = tonumber(gvar("MA3MCP_PORT") or "") or PORT
+		local tok
+		if not isLoopback(bind) then
+			local dir = pluginDir and pluginDir()
+			local f = dir and io.open(dir .. "/" .. NET_TOKEN_FILE, "rb")
+			if f then tok = trim(f:read("a") or ""); f:close() end
+			if not tok or #tok < 32 then tok = gvar("MA3MCP_TOKEN") end
+			if tok and #tok < 32 then tok = nil end
+		end
+		showNetBox(bind, port, tok)
+		return
+	end
 	-- laeuft schon? Nur stoppen, wenn die Schleife wirklich lebt (Herzschlag < 3 s). Nach einem Show-Wechsel kann
 	-- die alte Schleife tot sein, waehrend MA3_MCP_RUNNING noch true ist und der alte Socket den Port haelt.
 	if MA3_MCP_RUNNING and MA3_MCP_HEARTBEAT and (os.time() - MA3_MCP_HEARTBEAT) <= 3 then
@@ -3976,15 +4087,6 @@ local function Main(displayHandle, argument)
 	end
 	MA3_MCP_RUNNING = false
 
-	-- importierter Code: zuerst die aktuelle Datei aus dem Plugin-Ordner starten (siehe Hot-Reload)
-	if not loadedFromFile then
-		local fileMain, info = loadPluginFile()
-		if fileMain then
-			log("Starte Code aus %s", tostring(info))
-			return fileMain(displayHandle, argument)
-		end
-		log("Datei nicht geladen (%s), starte importierten Code %s", tostring(info), SERVER_VERSION)
-	end
 
 	local okSock, socket = pcall(require, "socket")
 	if not okSock or type(socket) ~= "table" then
@@ -4010,6 +4112,7 @@ local function Main(displayHandle, argument)
 	local port = tonumber(gvar("MA3MCP_PORT") or "") or PORT
 	NET.mode = not isLoopback(bind)
 	NET.bind = bind
+	NET.port = port
 	NET.allow = gvar("MA3MCP_ALLOW")
 	NET.token = nil
 	if NET.mode then
@@ -4054,6 +4157,9 @@ local function Main(displayHandle, argument)
 		log("NETZWERK-MODUS: erreichbar ueber alle/angegebene Schnittstelle(n) %s:%d. Clients brauchen den Header", bind, port)
 		log("  Authorization: Bearer %s", NET.token)
 		log("  Zugriff einschraenken: SetGlobalVariable \"MA3MCP_ALLOW\" \"192.168.1.\" ; zurueck auf lokal: Plugin-Argument 'local'")
+		log("  Token erneut anzeigen: Plugin \"MA3 MCP\" \"token\"")
+		-- MessageBox ist modal; der Socket ist schon gebunden, Anfragen warten bis OK gedrueckt ist
+		if arg == "net" or arg:match("^net=") or arg == "newtoken" then showNetBox(bind, port, NET.token) end
 	end
 
 	local okLoop, loopErr = pcall(function()

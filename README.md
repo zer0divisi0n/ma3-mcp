@@ -185,6 +185,7 @@ Standard ist **nur lokal** (127.0.0.1). Damit ein anderer Rechner (z. B. ein Lap
 | `Plugin "MA3 MCP" "net=192.168.1.5"` | nur auf dieser Adresse |
 | `Plugin "MA3 MCP" "local"` | zurück auf 127.0.0.1 |
 | `Plugin "MA3 MCP" "newtoken"` | neues Token erzeugen (alte Clients sind ausgesperrt) |
+| `Plugin "MA3 MCP" "token"` | Adresse, Token und Claude-Code-Befehl als Meldung in grandMA3 anzeigen; der Server läuft weiter |
 | `SetGlobalVariable "MA3MCP_BIND" "0.0.0.0"` | wie `net`, wirkt beim nächsten Start/Reload |
 | `SetGlobalVariable "MA3MCP_PORT" "8765"` | anderer Port |
 | `SetGlobalVariable "MA3MCP_ALLOW" "192.168.1.,10.0.0.7"` | nur Clients, deren IP mit einem dieser Präfixe beginnt |
@@ -192,6 +193,7 @@ Standard ist **nur lokal** (127.0.0.1). Damit ein anderer Rechner (z. B. ein Lap
 Im Netzwerk-Modus ist ein **Token Pflicht**:
 
 - Beim ersten Start wird ein zufälliges Token (48 Hex-Zeichen) erzeugt und in `network.token` im Plugin-Ordner gespeichert (geht das nicht, in der globalen Variable `MA3MCP_TOKEN`). Bei jedem Start im Netzwerk-Modus steht es in der **Command Line History** („Authorization: Bearer …“).
+- **Token anzeigen:** Beim Start mit `net`, `net=…` oder `newtoken` öffnet grandMA3 eine Meldung mit URL, Token (in 8er-Gruppen zum Ablesen, eingegeben wird es ohne Bindestriche) und dem fertigen `claude mcp add`-Befehl; bis „OK“ gedrückt ist, warten Anfragen. Jederzeit erneut mit `Plugin "MA3 MCP" "token"`. Auf der Übersichtsseite gibt es zusätzlich einen Kasten „Netzwerk-Modus“ mit Token (verdeckt, Anzeigen/Kopieren) und den Befehlen für Claude Code und die Bridge – aber nur, wenn die Seite **auf demselben Rechner** geöffnet wird (127.0.0.1 oder die eigene Bind-Adresse), nie für Geräte im Netz. Über MCP-Tools, `/tools.json` oder `/coverage` ist das Token nie abrufbar.
 - Jede Anfrage braucht den Header `Authorization: Bearer <Token>`, sonst `401` mit `WWW-Authenticate`. Der Vergleich läuft mit konstanter Laufzeit.
 - Die Übersichtsseite `http://<Konsole>:8765/` und `/coverage` zeigen ohne Token eine Anmeldeseite; das Token bleibt im `sessionStorage` des Browsers und geht nur per Header raus, nie in der URL.
 - `/reload` ist auch im Netzwerk-Modus nur vom eigenen Rechner erreichbar (eigener Admin-Token).
