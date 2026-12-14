@@ -2345,6 +2345,8 @@ function WR.exec(rights, command, opt)
 	info.result = tostring(res)
 	info.ok = info.result == "OK"
 	log("Schreib-Tool: %s -> %s", command, info.result)
+	-- grandMA3 uebernimmt den Zustand erst nach Rueckgabe der Kontrolle; kurz warten, damit "after" stimmt
+	if info.ok then pcall(coroutine.yield, opt.settle or 0.2) end
 	if not info.ok then return nil, "grandMA3 meldet: " .. info.result .. " (Befehl: " .. command .. ")", info end
 	return info
 end
