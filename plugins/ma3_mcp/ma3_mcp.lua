@@ -2334,6 +2334,49 @@ local AREAS = {
 local OPS = { "C", "R", "U", "D" }
 local OP_TEXT = { C = "Create", R = "Read", U = "Update", D = "Delete" }
 
+-- Hinweise zur Abdeckung (Quelle: docs/analysis/read-inventory.md). Als Daten neben AREAS, damit Tabelle und
+-- Begruendungen zusammen gepflegt werden. AREA_NOTES: Grenzen eines Bereichs; CELL_NOTES: Grund fuer graue/gelbe Zellen.
+local NOTES = {
+	{ id = "generic", title = "Nur generisch ueber ma3_command",
+		text = "Die Operation geht ueber die Befehlszeile (ma3_command), mit Rechtepruefung und confirm-Schutz. grandMA3 meldet dabei nur OK oder einen Fehler zurueck; ein eigenes Tool mit strukturiertem Ergebnis gibt es dafuer noch nicht." },
+	{ id = "na", title = "Fachlich nicht vorgesehen",
+		text = "Fuer diesen Bereich gibt es die Operation nicht, z. B. Playback-Zustand anlegen/loeschen, System-Info aendern oder eine Suche loeschen." },
+	{ id = "programmer_values", title = "Programmer-Werte nicht lesbar",
+		text = "Die Lua-API 2.5 hat keine dokumentierte Funktion, die Programmer-Werte je Fixture und Attribut liefert. Lesbar sind Selection, Programmer-Objekte und ihre Eigenschaften; Ausgangswerte ersatzweise ueber ma3_get_dmx / ma3_get_fixture." },
+	{ id = "dmx_granted", title = "DMX nur bei freigegebenen Universen",
+		text = "GetDMXUniverse/GetDMXValue liefern nur fuer Universen mit Ausgabe-Freigabe (Granted=Yes) Werte. Auf dem onPC ohne Node sind gepatchte Universen oft nicht freigegeben; das Tool meldet das." },
+	{ id = "dmx_break", title = "DMX-Breaks > 1",
+		text = "Die Adresse weiterer DMX-Breaks steht nicht in der Patch-Eigenschaft; solche Kanaele kommen ohne Adresse und Wert." },
+	{ id = "dmx_write", title = "DMX direkt schreiben",
+		text = "Der DMX-Ausgang ergibt sich aus Playbacks und Programmer. Direktes Setzen von DMX-Werten ist nicht vorgesehen." },
+	{ id = "list_output", title = "Textausgaben von Befehlen",
+		text = "Cmd() liefert nur OK/Fehler. Ausgaben von List, Info usw. landen in der Command Line History und sind nicht lesbar; Daten kommen deshalb ueber die Lese-Tools." },
+	{ id = "undo", title = "Undo-/Oops-Liste",
+		text = "Fuer die Undo-Liste gibt es in der Lua-API 2.5 keine Lese-Funktion." },
+	{ id = "secrets", title = "Bewusst verborgen",
+		text = "Passwoerter, PINs und Tokens werden nie ausgegeben (<verborgen>), Plugin-Code ebenfalls nicht (nur Komponenten und Dateinamen)." },
+	{ id = "showfile_delete", title = "Showdatei loeschen",
+		text = "Das Loeschen von Showdateien ist ueber den MCP-Server nicht vorgesehen." },
+}
+local NOTE_BY_ID = {}
+for _, n in ipairs(NOTES) do NOTE_BY_ID[n.id] = n end
+local AREA_NOTES = {
+	Programmer = { "programmer_values" }, DMX = { "dmx_granted", "dmx_break" }, User = { "secrets" },
+	Plugin = { "secrets" }, System = { "list_output", "undo" },
+}
+local CELL_NOTES = {
+	DMX = { C = "dmx_write", U = "dmx_write", D = "dmx_write" },
+	Showfile = { D = "showfile_delete" },
+}
+
+local function cellNote(areaId, op, status)
+	local n = CELL_NOTES[areaId] and CELL_NOTES[areaId][op]
+	if n then return NOTE_BY_ID[n] end
+	if status == "generic" then return NOTE_BY_ID.generic end
+	if status == "none" then return NOTE_BY_ID.na end
+	return nil
+end
+
 local function coverageData()
 	local areas = {}
 	local byId = {}
@@ -2381,7 +2424,15 @@ local function coverageJson()
 			ops[op] = obj({ tools = arr(c.tools), generic = arr(c.generic),
 				status = (#c.tools > 0 and "tool") or (#c.generic > 0 and "generic") or "none" })
 		end
-		outAreas[#outAreas + 1] = obj({ id = row.area.id, label = row.area.label, command_level = row.area.lvl, ops = ops })
+		local notes = arr()
+		for _, nid in ipairs(AREA_NOTES[row.area.id] or {}) do notes[#notes + 1] = nid end
+		for _, op in ipairs(OPS) do
+			local st = ops[op].status
+			local n = cellNote(row.area.id, op, st)
+			if n and st ~= "tool" then ops[op].note = n.id end
+		end
+		outAreas[#outAreas + 1] = obj({ id = row.area.id, label = row.area.label, command_level = row.area.lvl, ops = ops,
+			notes = #notes > 0 and notes or nil })
 	end
 	for _, t in ipairs(tools) do
 		local cv = arr()
@@ -2390,8 +2441,10 @@ local function coverageJson()
 			min_level = t.tool.levelText or levelName(t.tool.minLevel or ADMIN), ops = t.ops, covers = cv,
 			generic = t.tool.generic or nil })
 	end
+	local notes = arr()
+	for _, n in ipairs(NOTES) do notes[#notes + 1] = obj({ id = n.id, title = n.title, text = n.text }) end
 	return obj({ server = SERVER_NAME, version = SERVER_VERSION, ma3 = try(Version),
-		generated = os.date("%Y-%m-%d %H:%M:%S"), areas = outAreas, tools = outTools })
+		generated = os.date("%Y-%m-%d %H:%M:%S"), areas = outAreas, tools = outTools, notes = notes })
 end
 
 local function esc(s)
@@ -2416,10 +2469,18 @@ td.op{width:17%}.ok{background:var(--okbg);color:var(--ok)}.ok code{color:var(--
 .stat b{font-size:20px;display:block}
 ]==]
 
-local function coverageHtml()
+local function slug(s) return (tostring(s):gsub("[^%w_]+", "-")) end
+
+-- snapshot = true: Links fuer die gespeicherte Kopie im Repo (docs/mcp-tools.html, analysis/read-inventory.md)
+local function coverageHtml(snapshot)
 	local areas, tools = coverageData()
+	local toolsPage = snapshot and "mcp-tools.html" or "/"
 	local out = {}
 	local function w(s) out[#out + 1] = s end
+	local function toolLink(n) return '<a href="' .. toolsPage .. '#tool-' .. esc(n) .. '"><code>' .. esc(n) .. '</code></a>' end
+	local function noteLink(n, label)
+		return '<a href="#note-' .. n.id .. '" title="' .. esc(n.title .. ': ' .. n.text) .. '">' .. (label or esc(n.title)) .. '</a>'
+	end
 	local cnt = { tool = 0, generic = 0, none = 0 }
 	for _, row in ipairs(areas) do
 		for _, op in ipairs(OPS) do
@@ -2428,33 +2489,45 @@ local function coverageHtml()
 		end
 	end
 	w('<!DOCTYPE html>\n<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">')
-	w('<title>grandMA3 MCP &ndash; CRUD-Abdeckung</title><style>' .. COVERAGE_CSS .. '</style></head><body><main>')
+	w('<title>grandMA3 MCP &ndash; CRUD-Abdeckung</title><style>' .. COVERAGE_CSS
+		.. '.note{font-size:12px;margin-top:3px}.note a{color:inherit}section.n{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 14px;margin:0 0 8px}section.n h3{margin:0 0 4px;font-size:14px}:target{outline:2px solid var(--accent)}'
+		.. '</style></head><body><main>')
 	w('<h1>grandMA3 MCP &ndash; CRUD-Abdeckung</h1>')
 	w('<div class="muted">' .. esc(SERVER_NAME) .. ' ' .. esc(SERVER_VERSION) .. ' &middot; grandMA3 ' .. esc(try(Version) or "?")
 		.. ' &middot; erzeugt ' .. esc(os.date("%Y-%m-%d %H:%M:%S")) .. ' &middot; ' .. #TOOLS .. ' Tools &middot; '
-		.. '<a href="/">&Uuml;bersicht</a> &middot; <a href="/coverage.json">coverage.json</a></div>')
+		.. '<a href="' .. toolsPage .. '">Tool-&Uuml;bersicht</a> &middot; <a href="#hinweise">Hinweise</a> &middot; '
+		.. '<a href="' .. (snapshot and "mcp-coverage.json" or "/coverage.json") .. '">coverage.json</a>'
+		.. (snapshot and ' &middot; <a href="analysis/read-inventory.md">Lese-Inventar</a>' or '') .. '</div>')
 	w('<div class="stat"><div><b>' .. cnt.tool .. '</b>Zellen mit eigenem Tool</div><div><b>' .. cnt.generic
 		.. '</b>nur generisch&nbsp;&sup1;</div><div><b>' .. cnt.none .. '</b>nicht abgedeckt</div></div>')
-	w('<div class="legend"><span><span class="sw ok"></span>eigenes Tool mit strukturiertem Ergebnis</span>'
+	w('<div class="legend"><span><span class="sw ok"></span>eigenes Tool (Name f&uuml;hrt zur Beschreibung)</span>'
 		.. '<span><span class="sw gen"></span>nur &uuml;ber generische Tools&nbsp;&sup1;</span>'
-		.. '<span><span class="sw none"></span>nicht m&ouml;glich / noch nicht abgedeckt</span></div>')
+		.. '<span><span class="sw none"></span>nicht m&ouml;glich / nicht vorgesehen</span>'
+		.. '<span class="muted">Grund: Maus &uuml;ber die Zelle oder Link anklicken</span></div>')
 	w('<h2>Bereiche</h2><div class="wrap"><table><thead><tr><th>Bereich</th>')
 	for _, op in ipairs(OPS) do w('<th>' .. op .. ' &ndash; ' .. OP_TEXT[op] .. '</th>') end
 	w('<th>Stufe f&uuml;r &Auml;nderungen per Befehl</th></tr></thead><tbody>')
 	for _, row in ipairs(areas) do
-		w('<tr><td><b>' .. esc(row.area.label) .. '</b><br><span class="muted"><code>' .. esc(row.area.id) .. '</code></span></td>')
+		local id = row.area.id
+		local lim = {}
+		for _, nid in ipairs(AREA_NOTES[id] or {}) do lim[#lim + 1] = noteLink(NOTE_BY_ID[nid]) end
+		w('<tr id="area-' .. slug(id) .. '"><td><b>' .. esc(row.area.label) .. '</b><br><span class="muted"><code>' .. esc(id) .. '</code></span>'
+			.. (#lim > 0 and ('<div class="note">&#9888; ' .. table.concat(lim, ', ') .. '</div>') or '') .. '</td>')
 		for _, op in ipairs(OPS) do
 			local c = row.cells[op]
-			if #c.tools > 0 then
+			local status = (#c.tools > 0 and "tool") or (#c.generic > 0 and "generic") or "none"
+			local n = cellNote(id, op, status)
+			if status == "tool" then
 				local names = {}
-				for _, n in ipairs(c.tools) do names[#names + 1] = '<code>' .. esc(n) .. '</code>' end
+				for _, nm in ipairs(c.tools) do names[#names + 1] = toolLink(nm) end
 				w('<td class="op ok">' .. table.concat(names, '<br>') .. '</td>')
-			elseif #c.generic > 0 then
+			elseif status == "generic" then
 				local names = {}
-				for _, n in ipairs(c.generic) do names[#names + 1] = '<code>' .. esc(n) .. '</code>&nbsp;&sup1;' end
-				w('<td class="op gen">' .. table.concat(names, '<br>') .. '</td>')
+				for _, nm in ipairs(c.generic) do names[#names + 1] = toolLink(nm) .. '&nbsp;&sup1;' end
+				w('<td class="op gen" title="' .. esc(n.text) .. '">' .. table.concat(names, '<br>')
+					.. '<div class="note">' .. noteLink(n, 'Warum?') .. '</div></td>')
 			else
-				w('<td class="op none">&ndash;</td>')
+				w('<td class="op none" title="' .. esc(n.text) .. '">' .. noteLink(n, '&ndash;') .. '</td>')
 			end
 		end
 		w('<td class="muted">' .. esc(row.area.lvl or "&ndash;"):gsub("&amp;ndash;", "&ndash;") .. '</td></tr>')
@@ -2466,14 +2539,20 @@ local function coverageHtml()
 	w('<h2>Tools</h2><div class="wrap"><table><thead><tr><th>Tool</th><th>Titel</th><th>Mindeststufe</th><th>CRUD</th><th>Bereiche</th></tr></thead><tbody>')
 	for _, t in ipairs(tools) do
 		local cv = {}
-		for _, c in ipairs(t.covers) do cv[#cv + 1] = esc(c.area) .. '&nbsp;(' .. esc(c.ops) .. ')' end
-		local ops = t.ops ~= "" and t.ops or (t.tool.generic and ('generisch: ' .. t.tool.generic) or "&ndash;")
-		w('<tr><td><code>' .. esc(t.tool.name) .. '</code></td><td>' .. esc(t.tool.title) .. '</td><td>'
+		for _, c in ipairs(t.covers) do cv[#cv + 1] = '<a href="#area-' .. slug(c.area) .. '">' .. esc(c.area) .. '</a>&nbsp;(' .. esc(c.ops) .. ')' end
+		local ops = t.ops ~= "" and t.ops or (t.tool.generic and ('generisch: ' .. esc(t.tool.generic)) or "&ndash;")
+		w('<tr><td>' .. toolLink(t.tool.name) .. '</td><td>' .. esc(t.tool.title) .. '</td><td>'
 			.. esc(t.tool.levelText or levelName(t.tool.minLevel or ADMIN)) .. '</td><td>' .. ops .. '</td><td>'
 			.. (#cv > 0 and table.concat(cv, ', ') or '&ndash;') .. '</td></tr>')
 	end
 	w('</tbody></table></div>')
-	w('<p class="muted">Diese Seite erzeugt das Plugin aus dem Feld <code>covers</code> jedes Tools und der Liste <code>AREAS</code> '
+	w('<h2 id="hinweise">Hinweise und Grenzen</h2>')
+	for _, n in ipairs(NOTES) do
+		w('<section class="n" id="note-' .. n.id .. '"><h3>' .. esc(n.title) .. '</h3><div>' .. esc(n.text) .. '</div></section>')
+	end
+	w('<p class="muted">Ausf&uuml;hrlich: ' .. (snapshot and '<a href="analysis/read-inventory.md">docs/analysis/read-inventory.md</a>'
+		or '<code>docs/analysis/read-inventory.md</code> im Repo') .. '.</p>')
+	w('<p class="muted">Diese Seite erzeugt das Plugin aus dem Feld <code>covers</code> jedes Tools und den Listen <code>AREAS</code>/<code>NOTES</code> '
 		.. 'in <code>ma3_mcp.lua</code>. Schnappschuss im Repo: <code>docs/mcp-coverage.html</code> (aktualisieren mit '
 		.. '<code>tools/update-coverage.ps1</code>).</p></main></body></html>')
 	return table.concat(out)
@@ -2724,7 +2803,7 @@ h3{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute
 <h1 id="title"></h1><div class="muted" id="sub"></div><div class="meta" id="meta"></div>
 <div class="rights" id="rights"></div>
 <div id="tools"></div>
-<p class="muted">Diese Seite wird live aus der Tool-Tabelle des Plugins erzeugt. CRUD-Abdeckung: <a href="/coverage">/coverage</a>. Maschinenlesbar: <a href="/tools.json">/tools.json</a>, <a href="/coverage.json">/coverage.json</a>. Fuer Entwicklung: <code>npx @modelcontextprotocol/inspector</code>.</p>
+<p class="muted">Diese Seite wird live aus der Tool-Tabelle des Plugins erzeugt. CRUD-Abdeckung: <a id="covlink" href="/coverage">/coverage</a>. Maschinenlesbar: <a href="/tools.json">/tools.json</a>, <a href="/coverage.json">/coverage.json</a>. Fuer Entwicklung: <code>npx @modelcontextprotocol/inspector</code>.</p>
 </main>
 <script id="data" type="application/json">__DATA__</script>
 <script>
@@ -2784,12 +2863,16 @@ for (const t of D.tools) {
   const left = $('div', {}, $('h3', {}, 'Beschreibung'), $('div', {}, t.description || ''), $('h3', {}, 'Ausprobieren'), form);
   const right = $('div', {}, $('h3', {}, 'inputSchema'), $('pre', {}, JSON.stringify(t.inputSchema, null, 2)),
     $('h3', {}, 'annotations'), $('pre', {}, JSON.stringify(a, null, 2)), $('h3', {}, 'Ergebnis'), out);
-  document.getElementById('tools').append($('details', { class: 'tool' }, sum, $('div', { class: 'body' }, $('div', { class: 'grid' }, left, right))));
+  left.append($('p', {}, $('a', { href: D.coverageUrl + '#tools' }, '\u2190 zur CRUD-Abdeckung')));
+  document.getElementById('tools').append($('details', { class: 'tool', id: 'tool-' + t.name }, sum, $('div', { class: 'body' }, $('div', { class: 'grid' }, left, right))));
 }
+function openHash() { const el = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1))); if (el && el.tagName === 'DETAILS') { el.open = true; el.scrollIntoView(); } }
+window.addEventListener('hashchange', openHash); openHash();
 </script></body></html>]==]
 
-local function overviewHtml()
+local function overviewHtml(snapshot)
 	local data = encode(obj({
+		coverageUrl = snapshot and "mcp-coverage.html" or "/coverage",
 		server = obj({ name = SERVER_NAME, title = SERVER_TITLE, version = SERVER_VERSION }),
 		endpoint = "http://" .. HOST .. ":" .. PORT .. "/mcp",
 		protocolVersion = LATEST_PROTOCOL,
@@ -2909,11 +2992,11 @@ local function handleHttp(client, req)
 			return send(client, 405, "text/plain", "Nur POST", { Allow = "POST, DELETE" })
 		end
 	elseif req.path == "/" and req.method == "GET" then
-		return send(client, 200, "text/html; charset=utf-8", overviewHtml())
+		return send(client, 200, "text/html; charset=utf-8", overviewHtml(req.target:find("snapshot=1", 1, true) ~= nil))
 	elseif req.path == "/tools.json" and req.method == "GET" then
 		return sendJson(client, 200, toolsListResult())
 	elseif req.path == "/coverage" and req.method == "GET" then
-		return send(client, 200, "text/html; charset=utf-8", coverageHtml())
+		return send(client, 200, "text/html; charset=utf-8", coverageHtml(req.target:find("snapshot=1", 1, true) ~= nil))
 	elseif req.path == "/coverage.json" and req.method == "GET" then
 		return sendJson(client, 200, coverageJson())
 	elseif req.path == "/reload" and req.method == "POST" then
