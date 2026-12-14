@@ -3079,6 +3079,7 @@ registerTool({
 				return nil, "name darf nur Buchstaben, Ziffern, Leerzeichen, - und _ enthalten (max. 64 Zeichen)"
 			end
 			local exists, path = showFileExists(n)
+			if exists == nil then return nil, "Showordner nicht lesbar - Speichern unter neuem Namen abgelehnt (keine Pruefung moeglich)." end
 			if exists then return nil, "Eine Show '" .. n .. "' gibt es schon (" .. tostring(path) .. "). Anderen Namen waehlen." end
 			cmd = 'SaveShow "' .. n .. '"'
 			why = "speichert die Show als neue Datei '" .. n .. "'"
