@@ -34,13 +34,15 @@ local loadedFromFile = select(5, ...) == "ma3_mcp_reload"   -- true, wenn dieser
 
 -- ================================================================ Konfiguration
 
-local HOST            = "127.0.0.1"   -- nur lokal erreichbar; nicht aendern ohne Authentifizierung
+-- Standard: nur lokal (127.0.0.1). Netzwerk-Modus (z. B. Plugin auf einer Konsole) per Plugin-Argument
+-- 'net' / 'net=<IP>' oder globaler Variable MA3MCP_BIND; dann ist ein Bearer-Token Pflicht (siehe Netzwerk).
+local HOST            = "127.0.0.1"
 local PORT            = 8765
 local CLIENT_TIMEOUT  = 1.0           -- Sekunden je Lesevorgang eines Clients
 local MAX_BODY        = 1024 * 1024
 local SERVER_NAME     = "grandma3-mcp"
 local SERVER_TITLE    = "grandMA3 MCP Server"
-local SERVER_VERSION  = "0.5.0"
+local SERVER_VERSION  = "0.6.0"
 local LATEST_PROTOCOL = "2025-11-25"
 local SUPPORTED_PROTOCOLS = { ["2025-11-25"] = true, ["2025-06-18"] = true, ["2025-03-26"] = true }
 
@@ -3507,7 +3509,7 @@ end
 -- ================================================================ HTTP
 
 local STATUS_TEXT = { [200] = "OK", [202] = "Accepted", [204] = "No Content", [400] = "Bad Request",
-	[403] = "Forbidden", [404] = "Not Found", [405] = "Method Not Allowed", [413] = "Payload Too Large",
+	[401] = "Unauthorized", [403] = "Forbidden", [404] = "Not Found", [405] = "Method Not Allowed", [413] = "Payload Too Large",
 	[500] = "Internal Server Error" }
 
 local function readRequest(client)
@@ -3533,8 +3535,94 @@ local function readRequest(client)
 		if not data then return nil, "Body unvollstaendig (" .. tostring(berr) .. ")" end
 	end
 	local path = target:match("^[^?#]*")
-	return { method = method, path = path, target = target, headers = headers, body = body }
+	local peer = try(function() return (client:getpeername()) end)
+	return { method = method, path = path, target = target, headers = headers, body = body, peer = peer }
 end
+
+-- ================================================================ Netzwerk-Modus / Authentifizierung
+-- Konfiguration ohne Dateien (Konsole): Plugin-Argument oder globale Variablen der Show
+--   Plugin "MA3 MCP" "net"            alle Schnittstellen (0.0.0.0), merkt sich das in MA3MCP_BIND
+--   Plugin "MA3 MCP" "net=192.168.1.5" nur diese Adresse
+--   Plugin "MA3 MCP" "local"          zurueck auf 127.0.0.1
+--   Plugin "MA3 MCP" "newtoken"       neues Token erzeugen (alte Clients sind dann ausgesperrt)
+--   SetGlobalVariable "MA3MCP_BIND" "0.0.0.0" / "MA3MCP_PORT" "8765" / "MA3MCP_ALLOW" "192.168.1.,10.0.0.7"
+-- Token: Datei network.token im Plugin-Ordner (Fallback: globale Variable MA3MCP_TOKEN), wird beim Start im
+-- Netzwerk-Modus in die Command Line History geschrieben. Clients senden "Authorization: Bearer <Token>".
+local NET = { mode = false, token = nil, allow = nil, bind = "127.0.0.1" }
+local NET_TOKEN_FILE = "network.token"
+
+local function isLoopback(ip)
+	ip = tostring(ip or "")
+	return ip == "127.0.0.1" or ip:find("^127%.") ~= nil or ip == "::1" or ip == "localhost"
+end
+
+local function gvar(name)
+	local v = try(function() return GetVar(GlobalVars(), name) end)
+	if v == nil or tostring(v) == "" then return nil end
+	return tostring(v)
+end
+local function setGvar(name, value)
+	return try(function() return SetVar(GlobalVars(), name, value) end)
+end
+
+-- Vergleich mit konstanter Laufzeit (kein frueher Abbruch beim ersten Unterschied)
+local function sameSecret(a, b)
+	if type(a) ~= "string" or type(b) ~= "string" then return false end
+	local diff = (#a == #b) and 0 or 1
+	for i = 1, #b do
+		local x = a:byte(((i - 1) % math.max(#a, 1)) + 1) or 0
+		diff = diff | (x ~ b:byte(i))
+	end
+	return diff == 0
+end
+
+local function randomHex(n)
+	local f = io and io.open and io.open("/dev/urandom", "rb")   -- Konsole (Linux)
+	if f then
+		local bytes = f:read(n // 2)
+		f:close()
+		if bytes and #bytes == n // 2 then
+			return (bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+		end
+	end
+	math.randomseed()   -- Lua 5.4+: Seed aus Zeit und Adressen
+	local t = {}
+	for i = 1, n do t[i] = string.format("%x", math.random(0, 15)) end
+	return table.concat(t)
+end
+
+local function netClientAllowed(ip)
+	if not NET.allow or isLoopback(ip) then return true end
+	for prefix in NET.allow:gmatch("[^,%s]+") do
+		if tostring(ip):sub(1, #prefix) == prefix then return true end
+	end
+	return false
+end
+
+-- Token pruefen; im lokalen Modus immer erlaubt
+local function netAuthorized(req)
+	if not NET.mode then return true end
+	local h = req.headers["authorization"] or ""
+	local tok = h:match("^[Bb]earer%s+(%S+)%s*$")
+	return tok ~= nil and sameSecret(tok, NET.token or "")
+end
+
+-- Anmeldeseite fuer Browser (Token wird in sessionStorage gehalten und per Header gesendet, nie in der URL)
+local NET_LOGIN_HTML = [==[<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>grandMA3 MCP – Anmeldung</title><style>body{font:15px system-ui,sans-serif;max-width:520px;margin:60px auto;padding:0 16px}
+input{width:100%;padding:8px;font:inherit;margin:8px 0}button{padding:8px 14px;font:inherit}.e{color:#b3261e}</style></head><body>
+<h1>grandMA3 MCP</h1><p>Der Server l&auml;uft im Netzwerk-Modus. Token eingeben (steht in der Command Line History der Konsole bzw. in network.token):</p>
+<form id="f"><input id="t" type="password" autocomplete="off" placeholder="Token"><button>Anmelden</button></form><p id="m" class="e"></p>
+<script>
+async function load(tok){
+  const r = await fetch(location.pathname + location.search, { headers: { Authorization: 'Bearer ' + tok } });
+  if (r.status !== 200) { document.getElementById('m').textContent = 'Token falsch (' + r.status + ')'; sessionStorage.removeItem('ma3mcp_token'); return; }
+  sessionStorage.setItem('ma3mcp_token', tok);
+  const html = await r.text(); document.open(); document.write(html); document.close();
+}
+document.getElementById('f').onsubmit = e => { e.preventDefault(); load(document.getElementById('t').value.trim()); };
+const saved = sessionStorage.getItem('ma3mcp_token'); if (saved) load(saved);
+</script></body></html>]==]
 
 local function send(client, status, contentType, body, extraHeaders)
 	body = body or ""
@@ -3556,10 +3644,16 @@ local function sendJson(client, status, value, extraHeaders)
 end
 
 -- Schutz gegen DNS-Rebinding: Origin (falls vorhanden) muss lokal sein
-local function originAllowed(origin)
+local function originAllowed(origin, hostHeader)
 	if origin == nil or origin == "" then return true end
 	local host = origin:match("^https?://(%[[^%]]+%])") or origin:match("^https?://([^/:]+)")
-	return host == "localhost" or host == "127.0.0.1" or host == "[::1]"
+	if host == "localhost" or host == "127.0.0.1" or host == "[::1]" then return true end
+	-- Netzwerk-Modus: eigene Seite (Origin-Host = Host-Header), z. B. Uebersicht ueber http://<Konsole>:8765/
+	if NET.mode and hostHeader then
+		local hh = hostHeader:match("^(%[[^%]]+%])") or hostHeader:match("^([^:]+)")
+		return hh ~= nil and hh == host
+	end
+	return false
 end
 
 -- ================================================================ Uebersichtsseite (GET /)
@@ -3643,7 +3737,9 @@ for (const t of D.tools) {
     const body = { jsonrpc: '2.0', id: rid++, method: 'tools/call', params: { name: t.name, arguments: args } };
     out.textContent = '→ ' + JSON.stringify(body, null, 2) + '\n\n…';
     try {
-      const r = await fetch('/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream' }, body: JSON.stringify(body) });
+      const hdr = { 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream' };
+      const tok = sessionStorage.getItem('ma3mcp_token'); if (tok) hdr.Authorization = 'Bearer ' + tok;
+      const r = await fetch('/mcp', { method: 'POST', headers: hdr, body: JSON.stringify(body) });
       const j = await r.json();
       out.textContent = '→ ' + JSON.stringify(body, null, 2) + '\n\n← HTTP ' + r.status + '\n' + JSON.stringify(j, null, 2);
     } catch (e) { out.textContent = 'Fehler: ' + e; }
@@ -3750,7 +3846,23 @@ local stopRequested = false
 local pendingMain = nil
 
 local function handleHttp(client, req)
-	if not originAllowed(req.headers["origin"]) then
+	if NET.mode and not netClientAllowed(req.peer) then
+		log("Abgelehnt: Client %s nicht in MA3MCP_ALLOW", tostring(req.peer))
+		return send(client, 403, "text/plain", "Client nicht erlaubt")
+	end
+	-- /reload bleibt immer nur lokal (eigener Admin-Token)
+	-- (eigene Adresse zaehlt als lokal: TCP-Absender lassen sich nicht faelschen)
+	if req.path == "/reload" and NET.mode and not (isLoopback(req.peer) or req.peer == NET.bind) then
+		return send(client, 403, "text/plain", "/reload nur von diesem Rechner")
+	end
+	if req.path ~= "/reload" and not netAuthorized(req) then
+		if req.method == "GET" and (req.path == "/" or req.path == "/coverage") then
+			return send(client, 200, "text/html; charset=utf-8", NET_LOGIN_HTML)
+		end
+		return sendJson(client, 401, rpcError(nil, -32001, "Token fehlt oder falsch (Header Authorization: Bearer <Token>)"),
+			{ ["WWW-Authenticate"] = 'Bearer realm="grandma3-mcp"' })
+	end
+	if not originAllowed(req.headers["origin"], req.headers["host"]) then
 		log("Abgelehnt: fremder Origin %s", tostring(req.headers["origin"]))
 		return sendJson(client, 403, rpcError(nil, -32600, "Origin nicht erlaubt"))
 	end
@@ -3845,9 +3957,50 @@ local function Main(displayHandle, argument)
 
 	math.randomseed(math.floor(socket.gettime() * 1000) % 2147483647)
 
-	local okBind, srv, bindErr = pcall(socket.bind, HOST, PORT)
+	-- Netzwerk-Konfiguration: Argument > globale Variable > Standard 127.0.0.1
+	local arg = trim(tostring(argument or "")):lower()
+	if arg == "net" then setGvar("MA3MCP_BIND", "0.0.0.0")
+	elseif arg:match("^net=") then
+		local ip = arg:match("^net=([%d%.]+)$")
+		if ip then setGvar("MA3MCP_BIND", ip) else log("Ungueltiges Argument %s (erwartet net=<IPv4>)", arg) end
+	elseif arg == "local" then setGvar("MA3MCP_BIND", "127.0.0.1") end
+	local bind = gvar("MA3MCP_BIND") or "127.0.0.1"
+	if not (bind == "0.0.0.0" or bind:match("^%d+%.%d+%.%d+%.%d+$")) then
+		log("MA3MCP_BIND '%s' ungueltig, nutze 127.0.0.1", bind)
+		bind = "127.0.0.1"
+	end
+	local port = tonumber(gvar("MA3MCP_PORT") or "") or PORT
+	NET.mode = not isLoopback(bind)
+	NET.bind = bind
+	NET.allow = gvar("MA3MCP_ALLOW")
+	NET.token = nil
+	if NET.mode then
+		local dir = pluginDir and pluginDir()
+		local path = dir and (dir .. "/" .. NET_TOKEN_FILE)
+		local tok
+		if arg ~= "newtoken" then
+			if path then
+				local f = io.open(path, "rb")
+				if f then tok = trim(f:read("a") or ""); f:close() end
+			end
+			if not tok or #tok < 32 then tok = gvar("MA3MCP_TOKEN") end
+		end
+		if not tok or #tok < 32 then
+			tok = randomHex(48)
+			local saved = false
+			if path then
+				local f = io.open(path, "wb")
+				if f then f:write(tok); f:close(); saved = true end
+			end
+			if not saved then setGvar("MA3MCP_TOKEN", tok) end
+			log("Neues Netzwerk-Token erzeugt (%s)", saved and path or "globale Variable MA3MCP_TOKEN")
+		end
+		NET.token = tok
+	end
+
+	local okBind, srv, bindErr = pcall(socket.bind, bind, port)
 	if not okBind or not srv then
-		log("Port %s:%d nicht verfuegbar: %s (laeuft der Server schon?)", HOST, PORT, tostring(bindErr or srv))
+		log("Port %s:%d nicht verfuegbar: %s (laeuft der Server schon?)", bind, port, tostring(bindErr or srv))
 		return
 	end
 	server = srv
@@ -3857,7 +4010,12 @@ local function Main(displayHandle, argument)
 	pendingMain = nil
 	pcall(writeToken)
 	local served = 0
-	log("MCP-Server %s laeuft: http://%s:%d/mcp  (Uebersicht: http://%s:%d/)", SERVER_VERSION, HOST, PORT, HOST, PORT)
+	log("MCP-Server %s laeuft: http://%s:%d/mcp  (Uebersicht: http://%s:%d/)", SERVER_VERSION, bind, port, bind, port)
+	if NET.mode then
+		log("NETZWERK-MODUS: erreichbar ueber alle/angegebene Schnittstelle(n) %s:%d. Clients brauchen den Header", bind, port)
+		log("  Authorization: Bearer %s", NET.token)
+		log("  Zugriff einschraenken: SetGlobalVariable \"MA3MCP_ALLOW\" \"192.168.1.\" ; zurueck auf lokal: Plugin-Argument 'local'")
+	end
 
 	local okLoop, loopErr = pcall(function()
 		while MA3_MCP_RUNNING and not stopRequested do

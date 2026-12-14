@@ -175,6 +175,41 @@ claude mcp add --transport http ma3 http://127.0.0.1:8765/mcp
 }
 ```
 
+## Netzwerk-Modus (Plugin auf einer Konsole, ab 0.6.0)
+
+Standard ist **nur lokal** (127.0.0.1). Damit ein anderer Rechner (z. B. ein Laptop mit Claude) das Plugin auf einer Konsole erreicht, auf der keine zusätzliche Software installiert werden kann, schaltet man den Netzwerk-Modus ein – ohne Dateien zu bearbeiten:
+
+| Wie | Wirkung |
+|---|---|
+| Plugin mit Argument starten: `Plugin "MA3 MCP" "net"` | lauscht auf allen Schnittstellen (0.0.0.0), merkt sich das in der globalen Variable `MA3MCP_BIND` (wird mit der Show gespeichert) |
+| `Plugin "MA3 MCP" "net=192.168.1.5"` | nur auf dieser Adresse |
+| `Plugin "MA3 MCP" "local"` | zurück auf 127.0.0.1 |
+| `Plugin "MA3 MCP" "newtoken"` | neues Token erzeugen (alte Clients sind ausgesperrt) |
+| `SetGlobalVariable "MA3MCP_BIND" "0.0.0.0"` | wie `net`, wirkt beim nächsten Start/Reload |
+| `SetGlobalVariable "MA3MCP_PORT" "8765"` | anderer Port |
+| `SetGlobalVariable "MA3MCP_ALLOW" "192.168.1.,10.0.0.7"` | nur Clients, deren IP mit einem dieser Präfixe beginnt |
+
+Im Netzwerk-Modus ist ein **Token Pflicht**:
+
+- Beim ersten Start wird ein zufälliges Token (48 Hex-Zeichen) erzeugt und in `network.token` im Plugin-Ordner gespeichert (geht das nicht, in der globalen Variable `MA3MCP_TOKEN`). Bei jedem Start im Netzwerk-Modus steht es in der **Command Line History** („Authorization: Bearer …“).
+- Jede Anfrage braucht den Header `Authorization: Bearer <Token>`, sonst `401` mit `WWW-Authenticate`. Der Vergleich läuft mit konstanter Laufzeit.
+- Die Übersichtsseite `http://<Konsole>:8765/` und `/coverage` zeigen ohne Token eine Anmeldeseite; das Token bleibt im `sessionStorage` des Browsers und geht nur per Header raus, nie in der URL.
+- `/reload` ist auch im Netzwerk-Modus nur vom eigenen Rechner erreichbar (eigener Admin-Token).
+- Die Rechte des Users „MCP“ gelten unverändert.
+
+Verbinden:
+
+```powershell
+claude mcp add --transport http ma3 http://<Konsolen-IP>:8765/mcp --header "Authorization: Bearer <Token>"
+```
+
+Bridge (Claude Desktop): `"args": ["-url", "http://<Konsolen-IP>:8765/mcp", "-token", "<Token>"]` oder Umgebungsvariable `MA3_MCP_TOKEN`.
+
+Hinweise:
+
+- Auf einem Windows-PC mit grandMA3 onPC fragt die Windows-Firewall beim ersten Lauschen auf einer Netzwerkadresse eventuell nach, ob grandMA3 Verbindungen annehmen darf (Port 8765/TCP). Ohne Freigabe kommen andere Rechner nicht durch.
+- Getestet auf diesem PC (onPC 2.5.0.3): Bindung an die LAN-Adresse, Anfragen über die LAN-Adresse ohne Token → 401, falsches Token → 401, mit Token → 200; Bridge mit `MA3_MCP_TOKEN` → funktioniert, ohne → 401; danach zurück auf lokal. Ein Test von einem zweiten Gerät und auf einer echten Konsole steht noch aus (z. B. Übersichtsseite im Handy-Browser öffnen und das Token eingeben).
+
 ## Bridge bauen
 
 Dafür muss Go (1.22 oder neuer) installiert sein.
@@ -189,7 +224,8 @@ Die URL lässt sich mit `-url` oder der Umgebungsvariable `MA3_MCP_URL` setzen.
 
 ## Sicherheit
 
-- Der Server lauscht **nur auf 127.0.0.1**. Es gibt **keine Authentifizierung**: Jedes Programm auf diesem Rechner kann Befehle schicken. Setze `HOST` nicht auf eine Netzwerkadresse.
+- Standard: Der Server lauscht **nur auf 127.0.0.1** ohne Authentifizierung – jedes Programm auf diesem Rechner kann Befehle schicken.
+- Netzwerk-Modus: **unverschlüsseltes HTTP** mit Bearer-Token. Nur in einem abgeschotteten Show-Netz verwenden, nie ins Internet freigeben und nicht in fremden WLANs; wer den Verkehr mitlesen kann, sieht das Token. Mit `MA3MCP_ALLOW` auf bekannte Rechner beschränken, nach der Show `local` setzen. Bei Verdacht `newtoken`.
 - Anfragen mit einem fremden `Origin`-Header werden abgelehnt (Schutz gegen DNS-Rebinding aus dem Browser).
 - `ma3_command` verlangt bei gefährlichen Schlüsselwörtern `confirm=true`. Das ist eine Sicherung gegen Versehen, keine echte Rechteprüfung. Die Erkennung arbeitet mit Wortanfängen, damit auch Abkürzungen wie `Del` erfasst werden. Sie kann trotzdem nicht jede Schreibweise abdecken.
 - `Cmd()` läuft synchron. Laut Handbuch kann ein fehlerhafter Befehl das System blockieren (`lua_objectfree_cmd`).

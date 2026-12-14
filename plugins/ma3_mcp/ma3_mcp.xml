@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <GMA3 DataVersion="0.8.84.0">
-    <UserPlugin Name="MA3 MCP" Version="0.5.0.0" Path="/ma3_mcp">
+    <UserPlugin Name="MA3 MCP" Version="0.6.0.0" Path="/ma3_mcp">
         <ComponentLua Name="ma3_mcp" FileName="ma3_mcp.lua" />
     </UserPlugin>
 </GMA3>

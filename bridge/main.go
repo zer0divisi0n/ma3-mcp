@@ -34,6 +34,7 @@ const defaultURL = "http://127.0.0.1:8765/mcp"
 
 type bridge struct {
 	url    string
+	token  string
 	client *http.Client
 	out    *bufio.Writer
 	outMu  sync.Mutex
@@ -46,6 +47,7 @@ type bridge struct {
 func main() {
 	urlFlag := flag.String("url", "", "MCP endpoint of the grandMA3 plugin (env MA3_MCP_URL, default "+defaultURL+")")
 	timeout := flag.Duration("timeout", 60*time.Second, "timeout per request")
+	tokenFlag := flag.String("token", "", "bearer token for network mode (env MA3_MCP_TOKEN); sent as Authorization header")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -66,8 +68,14 @@ func main() {
 		url = defaultURL
 	}
 
+	token := *tokenFlag
+	if token == "" {
+		token = os.Getenv("MA3_MCP_TOKEN")
+	}
+
 	b := &bridge{
 		url:    url,
+		token:  token,
 		client: &http.Client{Timeout: *timeout},
 		out:    bufio.NewWriter(os.Stdout),
 	}
@@ -119,6 +127,9 @@ func (b *bridge) forward(msg []byte) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if b.token != "" {
+		req.Header.Set("Authorization", "Bearer "+b.token)
+	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	b.mu.Lock()
 	if b.sessionID != "" {
@@ -244,6 +255,9 @@ func (b *bridge) closeSession() {
 		return
 	}
 	req.Header.Set("Mcp-Session-Id", sid)
+	if b.token != "" {
+		req.Header.Set("Authorization", "Bearer "+b.token)
+	}
 	c := &http.Client{Timeout: 2 * time.Second}
 	if resp, err := c.Do(req); err == nil {
 		resp.Body.Close()
