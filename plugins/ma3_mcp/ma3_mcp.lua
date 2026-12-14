@@ -2756,11 +2756,15 @@ registerTool({
 		local seq, err = findSequence(type(args.sequence) == "string" and trim(args.sequence) or args.sequence)
 		if not seq then return nil, err end
 		local sAddr = "Sequence " .. hNo(seq)
-		local cAddr = "Cue " .. WR.num(args.cue) .. " " .. sAddr
+		-- Reihenfolge Sequenz -> Cue: "Label Cue 1 Sequence 990" wirkt laut Test auf die Sequenz
+		local cAddr = sAddr .. " Cue " .. WR.num(args.cue)
 		local cue = WR.findCue(seq, args.cue)
 		local function rb(c)
 			if not c then return nil end
-			return obj({ number = cueNumber(c), name = hName(c) and tostring(hName(c)) or nil, properties = allProps(c, { compact = true }) })
+			local r = obj({ number = cueNumber(c), name = hName(c) and tostring(hName(c)) or nil, properties = allProps(c, { compact = true }) })
+			local p = hPtr(c, 1)
+			if p and hClass(p) == "Part" then r.part0 = allProps(p, { compact = true, skipCueTiming = true }) end
+			return r
 		end
 		local before = rb(cue)
 		local act = args.action
@@ -3113,8 +3117,8 @@ local OP_TEXT = { C = "Create", R = "Read", U = "Update", D = "Delete" }
 local NOTES = {
 	{ id = "generic", title = "Nur generisch ueber ma3_command",
 		text = "Die Operation geht ueber die Befehlszeile (ma3_command), mit Rechtepruefung und confirm-Schutz. grandMA3 meldet dabei nur OK oder einen Fehler zurueck; ein eigenes Tool mit strukturiertem Ergebnis gibt es dafuer noch nicht." },
-	{ id = "untested_write", title = "Schreib-Tools oberhalb Playback noch nicht echt getestet",
-		text = "Die Tools ab Stufe Presets/Program/Setup (ma3_object, ma3_cue, ma3_set_property, ma3_macro, ma3_assign, ma3_programmer_set, ma3_clear, ma3_patch, ma3_oops) sind bisher nur auf Ablehnung durch die Rechtepruefung getestet, weil der User MCP Playback-Rechte hat." },
+	{ id = "untested_write", title = "Teilweise noch nicht echt getestet",
+		text = "Echt getestet (Show-Kopie): ma3_playback, ma3_fader, ma3_programmer_set, ma3_clear, ma3_cue (store/update/label/delete/timing/trigger), ma3_set_property, ma3_object store/label/delete (Sequence, Group, Preset). Noch offen: ma3_object copy/move, ma3_macro, ma3_assign, ma3_oops, ma3_patch, ma3_object fuer Page/Appearance und die uebrigen Typen." },
 	{ id = "na", title = "Fachlich nicht vorgesehen",
 		text = "Fuer diesen Bereich gibt es die Operation nicht, z. B. Playback-Zustand anlegen/loeschen, System-Info aendern oder eine Suche loeschen." },
 	{ id = "programmer_values", title = "Programmer-Werte nicht lesbar",
