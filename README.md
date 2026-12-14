@@ -136,23 +136,35 @@ Solange das Plugin läuft:
 
 MCP beschreibt sich selbst: Jeder Client fragt die Tools mit `tools/list` ab, samt Beschreibung und JSON-Schema. Eine eigene Dokumentation wie OpenAPI braucht es deshalb nicht. Die Übersichtsseite und der Inspector sind die Ansicht für Menschen.
 
+## Download
+
+Fertige Pakete stehen unter **Releases**:
+
+| Datei | Inhalt |
+|---|---|
+| `ma3-mcp-plugin-<version>.zip` | das grandMA3-Plugin (`ma3_mcp/ma3_mcp.lua`, `ma3_mcp/ma3_mcp.xml`) |
+| `ma3-mcp-bridge-<version>-<os>-<arch>.zip` / `.tar.gz` | die optionale stdio-Bridge für Windows, macOS (arm64/amd64) und Linux |
+| `SHA256SUMS.txt` | Prüfsummen |
+
 ## Plugin installieren
 
-1. Den Ordner `plugins/ma3_mcp` (mit `ma3_mcp.lua` und `ma3_mcp.xml`) nach
-   `C:\ProgramData\MALightingTechnology\gma3_library\datapools\plugins\ma3_mcp\` kopieren.
+1. Den Ordner `ma3_mcp` (mit `ma3_mcp.lua` und `ma3_mcp.xml`) nach
+   `C:\ProgramData\MALightingTechnology\gma3_library\datapools\plugins\ma3_mcp\` kopieren
+   (auf einer Konsole per USB-Stick in den Plugin-Ordner der Bibliothek).
 2. In grandMA3 im Plugin-Pool ein leeres Plugin editieren → **Import** → `ma3_mcp/ma3_mcp.xml` → **Import**.
-3. Nach Änderungen an der `.lua`-Datei in der Befehlszeile `ReloadAllPlugins` eingeben.
+   Das ist **einmalig** nötig: Danach lädt das Plugin beim Start immer die aktuelle `ma3_mcp.lua` aus dem Ordner (siehe Hot-Reload).
+3. In der Show einen User **„MCP“** anlegen und seine Rechte setzen (siehe „Rechte über den User „MCP““). Ohne ihn darf der Server nur lesen.
 
 ## Starten und Stoppen
 
 - Starten: Plugin im Pool antippen oder `Plugin "MA3 MCP"` eingeben.
-  In der Command Line History erscheint `[MA3-MCP] MCP-Server 0.2.0 laeuft: http://127.0.0.1:8765/mcp`.
+  In der Command Line History erscheint `[MA3-MCP] MCP-Server 0.6.1 laeuft: http://127.0.0.1:8765/mcp`.
 - Stoppen: das Plugin noch einmal starten, oder
   ```powershell
   Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/stop
   ```
 
-Der Port steht oben in `ma3_mcp.lua` (`PORT = 8765`).
+Standard-Port ist 8765; ändern mit `SetGlobalVariable "MA3MCP_PORT" "<Port>"`.
 
 ## Mit Claude verbinden
 
@@ -232,7 +244,8 @@ Die URL lässt sich mit `-url` oder der Umgebungsvariable `MA3_MCP_URL` setzen.
 - Anfragen mit einem fremden `Origin`-Header werden abgelehnt (Schutz gegen DNS-Rebinding aus dem Browser).
 - `ma3_command` verlangt bei gefährlichen Schlüsselwörtern `confirm=true`. Das ist eine Sicherung gegen Versehen, keine echte Rechteprüfung. Die Erkennung arbeitet mit Wortanfängen, damit auch Abkürzungen wie `Del` erfasst werden. Sie kann trotzdem nicht jede Schreibweise abdecken.
 - `Cmd()` läuft synchron. Laut Handbuch kann ein fehlerhafter Befehl das System blockieren (`lua_objectfree_cmd`).
-- Befehle laufen mit den Rechten des Users, der in grandMA3 eingeloggt ist.
+- Was der Server darf, bestimmt die Rechtestufe des Users „MCP“ in der Show (bei jedem Aufruf neu gelesen). Die Befehle selbst laufen in der Sitzung des in grandMA3 eingeloggten Users. Das Plugin legt keine User an und ändert keine Rechte.
+- Passwörter und andere geheime Eigenschaften werden von den Lese-Tools nie ausgegeben und von `ma3_set_property` nicht gesetzt.
 
 ## Ordner
 
@@ -243,3 +256,10 @@ Die URL lässt sich mit `-url` oder der Umgebungsvariable `MA3_MCP_URL` setzen.
 | `bridge/` | stdio↔HTTP-Bridge in Go |
 | `docs/analysis/` | Auswertung des Handbuchs |
 | `docs/2.5/` | lokale Kopie des Handbuchs (nicht im Git) |
+| `tools/` | Hilfsskripte (Hot-Reload, Coverage-Snapshot, QR-Test) |
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE). Keine Fremdbibliotheken: Das Plugin nutzt nur, was grandMA3 mitbringt (LuaSocket, `json.lua`), der QR-Encoder auf der Übersichtsseite ist eine eigene Umsetzung, die Bridge nutzt nur die Go-Standardbibliothek.
+
+grandMA3 ist eine Marke der MA Lighting Technology GmbH. Dieses Projekt ist kein offizielles Produkt von MA Lighting.

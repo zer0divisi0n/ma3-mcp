@@ -9,3 +9,10 @@ dist/
 .vscode/
 Thumbs.db
 .DS_Store
+
+# Geheimnisse und Shows (nie veroeffentlichen)
+network.token
+reload.token
+*.token
+*.show
+*.backup

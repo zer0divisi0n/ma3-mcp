@@ -42,7 +42,7 @@ local CLIENT_TIMEOUT  = 1.0           -- Sekunden je Lesevorgang eines Clients
 local MAX_BODY        = 1024 * 1024
 local SERVER_NAME     = "grandma3-mcp"
 local SERVER_TITLE    = "grandMA3 MCP Server"
-local SERVER_VERSION  = "0.6.0"
+local SERVER_VERSION  = "0.6.1"
 local LATEST_PROTOCOL = "2025-11-25"
 local SUPPORTED_PROTOCOLS = { ["2025-11-25"] = true, ["2025-06-18"] = true, ["2025-03-26"] = true }
 
