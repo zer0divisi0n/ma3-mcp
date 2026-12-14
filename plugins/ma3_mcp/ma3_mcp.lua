@@ -3047,19 +3047,47 @@ registerTool({
 -- Aktion rueckgaengig gemacht wird, laesst sich ueber die Lua-API nicht lesen -> unvorhersehbar.
 
 -- ---------------------------------------------------------------- ma3_save_show
+-- Handbuch: keyword_saveshow (SaveShow ["Name"]). Mit name wird unter neuem Namen gespeichert; die geladene Show
+-- heisst danach so. Einen bestehenden Showfile-Namen zu ueberschreiben lehnt das Tool ab.
+local function showFileExists(name)
+	local p = try(function() return GetPath(Enums.PathType.Shows) end) or try(GetPath, "shows")
+	if not p or not io or not io.open then return nil, nil end
+	local path = tostring(p):gsub("[/\\]+$", "") .. "/" .. name .. ".show"
+	local f = io.open(path, "rb")
+	if f then f:close() return true, path end
+	return false, path
+end
+
 registerTool({
 	name = "ma3_save_show",
 	title = "Show speichern",
-	description = "Speichert die geladene Show (SaveShow) unter ihrem aktuellen Namen. Nur mit confirm=true. Neue Show, "
-		.. "Show laden und Speichern unter anderem Namen bleiben bewusst ma3_command vorbehalten.",
-	inputSchema = writeSchema({}),
+	description = "Speichert die geladene Show (SaveShow). Ohne name unter dem aktuellen Namen, mit name unter einem NEUEN "
+		.. "Namen (die geladene Show heisst danach so; bestehende Showdateien werden nicht ueberschrieben). Immer nur mit "
+		.. "confirm=true. Neue Show und Show laden bleiben bewusst ma3_command vorbehalten.",
+	inputSchema = writeSchema({
+		name = obj({ type = "string", description = "Optional: neuer Showname (Buchstaben, Ziffern, Leerzeichen, - und _)" }),
+	}),
 	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = true, openWorldHint = false }),
 	minLevel = ADMIN,
-	covers = { { "Showfile", "U" } },
+	covers = { { "Showfile", "CU" } },
 	handler = function(args, rights)
-		local info, err, data = WR.exec(rights, "SaveShow", { minLevel = ADMIN, action = "save", confirm = args.confirm,
-			needConfirm = "speichert die Show und ueberschreibt die Datei" })
+		local cmd, why = "SaveShow", "speichert die Show und ueberschreibt die Datei"
+		local target
+		if args.name ~= nil then
+			local n = trim(args.name)
+			if n == "" or #n > 64 or not n:match("^[%w][%w _%-]*$") then
+				return nil, "name darf nur Buchstaben, Ziffern, Leerzeichen, - und _ enthalten (max. 64 Zeichen)"
+			end
+			local exists, path = showFileExists(n)
+			if exists then return nil, "Eine Show '" .. n .. "' gibt es schon (" .. tostring(path) .. "). Anderen Namen waehlen." end
+			cmd = 'SaveShow "' .. n .. '"'
+			why = "speichert die Show als neue Datei '" .. n .. "'"
+			target = path
+		end
+		local info, err, data = WR.exec(rights, cmd, { minLevel = ADMIN, action = "save", confirm = args.confirm, needConfirm = why })
 		if not info then return nil, err, data end
+		info.file = target
+		if target then info.file_exists = (showFileExists(trim(args.name))) end
 		info.showfile_status = try(GetShowFileStatus)
 		info.unsaved_changes = try(NeedShowSave)
 		return info
