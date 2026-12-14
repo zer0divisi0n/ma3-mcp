@@ -37,6 +37,25 @@ Claude Desktop ──stdio──► ma3-mcp-bridge (Go) ──HTTP──► Lua-
 | `ma3_check_command` | nur lesend | View | Prüft einen Befehl, ohne ihn auszuführen: benötigte Stufe, auslösendes Wort, erlaubt?, braucht confirm? |
 | `ma3_command` | ändert Daten | je nach Befehl | Befehl ausführen. Ergebnis z. B. `OK` / `Syntax Error` / `Illegal Command` / `Object not found`. Gefährliche Befehle brauchen zusätzlich `confirm=true` |
 
+Schreib-Tools (ab 0.5.0). Sie bauen den Befehl aus geprüften Parametern (Zahlen, Auswahllisten, Namen ohne verbotene Zeichen), prüfen die Stufe des Tools **und** die Einstufung des fertigen Befehls wie `ma3_command`, verlangen für Löschen/Überschreiben `confirm=true` und liefern den gesendeten Befehl, die Rückmeldung von grandMA3 und das betroffene Objekt vorher/nachher:
+
+| Tool | Mindeststufe | Zweck |
+|---|---|---|
+| `ma3_playback` | Playback | go, go_back, goto (Cue, Fade), top, pause, off, on, kill auf Sequenz oder Executor |
+| `ma3_fader` | Playback | Fader eines Executors (Master, X, Temp, Rate, Speed, Time) auf Prozentwert, optional mit Fade |
+| `ma3_programmer_set` | Program | Fixtures/Gruppe auswählen und Wert (optional Attribut) oder Preset setzen |
+| `ma3_clear` | Program | Clear, ClearSelection, ClearActive, ClearAll |
+| `ma3_object` | Presets/Program | Pool-Objekte store/label/delete/copy/move (Sequence, Group, Macro, Preset, Timecode, Timer, World, Filter, MAtricks, Layout, View, Appearance, Page) |
+| `ma3_cue` | Program | Cue store/update/label/delete, Zeiten, Trigger |
+| `ma3_set_property` | Presets/Program | Eine Eigenschaft eines Pool-Objekts setzen (Set … Property) |
+| `ma3_macro` | Program | Makro mit Befehlszeilen anlegen/ersetzen (führt es nicht aus) |
+| `ma3_assign` | Program | Objekt auf Executor legen, Appearance zuweisen, Zuweisung entfernen |
+| `ma3_patch` | Setup | DMX-Adresse setzen/entfernen, Fixture umbenennen/löschen |
+| `ma3_oops` | Program | Letzte Aktion rückgängig |
+| `ma3_save_show` | Admin | Show unter ihrem Namen speichern (nur mit confirm) |
+
+Bewusst nicht als eigenes Tool: NewShow, LoadShow, Shutdown, Login, Lua – nur über `ma3_command` mit `confirm=true` und Admin.
+
 Welche Bereiche lesbar sind und was die API nicht hergibt: [docs/analysis/read-inventory.md](docs/analysis/read-inventory.md).
 
 Ein neues Tool ist ein einziger `registerTool({...})`-Eintrag in `plugins/ma3_mcp/ma3_mcp.lua` (mit `minLevel` und `covers`).

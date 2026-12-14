@@ -40,7 +40,7 @@ local CLIENT_TIMEOUT  = 1.0           -- Sekunden je Lesevorgang eines Clients
 local MAX_BODY        = 1024 * 1024
 local SERVER_NAME     = "grandma3-mcp"
 local SERVER_TITLE    = "grandMA3 MCP Server"
-local SERVER_VERSION  = "0.4.0"
+local SERVER_VERSION  = "0.5.0"
 local LATEST_PROTOCOL = "2025-11-25"
 local SUPPORTED_PROTOCOLS = { ["2025-11-25"] = true, ["2025-06-18"] = true, ["2025-03-26"] = true }
 
@@ -510,8 +510,11 @@ local function classifyCommand(command)
 				level, why = PROGRAM, "Funktion '" .. funcWord .. "' auf Nicht-Preset"
 			end
 			-- "At" nur auf Playback-Objekte (z. B. Executor 201 At 50 = Faderwert) ist Abspielen, kein Programmieren
-			local onlyAt = funcWords["at"] and next(funcWords, nil) ~= nil
-			for fw in pairs(funcWords) do if fw ~= "at" then onlyAt = false end end
+			-- auch zusammen mit Playback-Funktionen, z. B. "FaderMaster Page 1.201 At 50"
+			local onlyAt = funcWords["at"] and true or false
+			for fw in pairs(funcWords) do
+				if fw ~= "at" and not (KW[fw] and KW[fw].kind == "F" and KW[fw].level <= PLAYBACK) then onlyAt = false end
+			end
 			if onlyAt and objCount > 0 and onlyPlaybackObjs and level == PROGRAM then
 				level, why = PLAYBACK, "'At' auf Playback-Objekt"
 			end
@@ -2283,6 +2286,775 @@ registerTool({
 	end,
 })
 
+-- ================================================================ Schreib-Tools (0.5.0)
+-- Grundsaetze:
+--  * Jedes Tool baut den Befehl aus geprueften, typisierten Parametern (Zahlen, Auswahllisten, Namen in
+--    Anfuehrungszeichen ohne verbotene Zeichen), nie aus freiem Text.
+--  * Rechte: Stufe des Tools/der Aktion UND Einstufung des fertigen Befehls (classifyCommand) wie bei
+--    ma3_command; es gilt die hoehere. Loeschen/Ueberschreiben nur mit confirm=true.
+--  * Ergebnis: der gesendete Befehl, die Rueckmeldung von grandMA3 und eine Rueckmeldung des betroffenen
+--    Objekts (vorher/nachher), damit die Wirkung sichtbar ist.
+local WR = {}
+
+-- Namen fuer Label/Store: laut Handbuch (keyword_label) verboten: \ " $ & * ? , . ; ^ { | } ~
+function WR.name(s, what)
+	if type(s) ~= "string" then return nil, (what or "Name") .. " fehlt" end
+	s = trim(s)
+	if s == "" then return nil, (what or "Name") .. " ist leer" end
+	if #s > 64 then return nil, (what or "Name") .. " ist zu lang (max. 64 Zeichen)" end
+	if s:find('[\\"%$&%*%?,%.;%^{|}~%c]') then
+		return nil, (what or "Name") .. " enthaelt ein verbotenes Zeichen (nicht erlaubt: \\ \" $ & * ? , . ; ^ { | } ~)"
+	end
+	return '"' .. s .. '"'
+end
+
+-- Objekt-Referenz: ganze Zahl oder Name (in Anfuehrungszeichen)
+function WR.ref(v, what)
+	if type(v) == "number" then
+		local n = math.tointeger(v)
+		if not n or n < 1 then return nil, (what or "Nummer") .. " muss eine ganze Zahl >= 1 sein" end
+		return tostring(n)
+	end
+	if type(v) == "string" and v:match("^%s*%d+%s*$") then return trim(v) end
+	return WR.name(v, what)
+end
+
+-- Zahl fuer Befehle (Cue-Nummer, Zeit, Wert) ohne Exponent, max. 3 Nachkommastellen
+function WR.num(n)
+	local s = string.format("%.3f", n):gsub("0+$", ""):gsub("%.$", "")
+	return s
+end
+
+-- fuehrt einen fertig gebauten Befehl aus. opt: minLevel (Stufe der Aktion), confirm, needConfirm (Grund)
+function WR.exec(rights, command, opt)
+	opt = opt or {}
+	local cls = classifyCommand(command)
+	local need, why = cls.level, cls.reason
+	if opt.minLevel and opt.minLevel > need then need, why = opt.minLevel, "Aktion " .. (opt.action or "") end
+	local info = obj({ command = command, required_level = levelName(need), mcp_rights = rights.name, reason = why })
+	if rights.level < need then
+		return nil, rightsDenied(need, rights, "Der Befehl '" .. command .. "' (" .. why .. ")"), info
+	end
+	local hits = dangerousHits(command)
+	if (opt.needConfirm or #hits > 0) and opt.confirm ~= true then
+		local what = opt.needConfirm or ("enthaelt " .. table.concat(hits, ", "))
+		return nil, "Nicht ausgefuehrt: '" .. command .. "' " .. what .. ". Wenn das gewollt ist, erneut mit confirm=true aufrufen.", info
+	end
+	local ok, res = pcall(Cmd, command)
+	if not ok then return nil, "Cmd() ist fehlgeschlagen: " .. tostring(res), info end
+	info.result = tostring(res)
+	info.ok = info.result == "OK"
+	log("Schreib-Tool: %s -> %s", command, info.result)
+	if not info.ok then return nil, "grandMA3 meldet: " .. info.result .. " (Befehl: " .. command .. ")", info end
+	return info
+end
+
+-- Executor-Adresse: "Page 2.201" bzw. "Executor 201" (aktuelle Page)
+function WR.execAddr(exec, page)
+	if page then return "Page " .. page .. "." .. exec end
+	return "Executor " .. exec
+end
+
+function WR.execHandle(exec, page)
+	local p = page and childByNo(childByName(try(DataPool), "Pages"), page) or try(CurrentExecPage)
+	return p and childByNo(p, exec), p
+end
+
+-- Zustand eines Playback-Objekts (Sequenz) kurz
+function WR.playState(o)
+	if type(o) ~= "userdata" then return nil end
+	local st = obj({ object = brief(o), active = hActive(o),
+		fader_master = try(function() return o:GetFaderText({ token = "FaderMaster" }) end) })
+	if hClass(o) == "Sequence" then st.current_cue = cueRef(hGet(o, "CurrentCue")) end
+	return st
+end
+
+function WR.findCue(seq, cue)
+	local want = math.floor(cue * 1000 + 0.5)
+	for i = 1, hCount(seq) do
+		local c = hPtr(seq, i)
+		if c and hClass(c) == "Cue" and tonumber(hGet(c, "No")) == want then return c end
+	end
+	return nil
+end
+
+-- Pool-Typen fuer Objekt-Tools: Schluesselwort, Pool (resolvePool), Bereich fuer /coverage, Stufe
+WR.TYPES = {
+	Sequence    = { kw = "Sequence",    pool = "Sequences",   area = "Sequence",     level = PROGRAM },
+	Group       = { kw = "Group",       pool = "Groups",      area = "Group",        level = PROGRAM },
+	Macro       = { kw = "Macro",       pool = "Macros",      area = "Macro",        level = PROGRAM },
+	Timecode    = { kw = "Timecode",    pool = "Timecodes",   area = "Timecode",     level = PROGRAM },
+	Timer       = { kw = "Timer",       pool = "Timers",      area = "Timer",        level = PROGRAM },
+	World       = { kw = "World",       pool = "Worlds",      area = "World/Filter", level = PROGRAM },
+	Filter      = { kw = "Filter",      pool = "Filters",     area = "World/Filter", level = PROGRAM },
+	MAtricks    = { kw = "MAtricks",    pool = "MAtricks",    area = "MAtricks",     level = PROGRAM },
+	Layout      = { kw = "Layout",      pool = "Layouts",     area = "View/Layout",  level = PROGRAM },
+	View        = { kw = "View",        pool = "Views",       area = "View/Layout",  level = PROGRAM },
+	Appearance  = { kw = "Appearance",  pool = "Appearances", area = "Appearance",   level = PROGRAM },
+	Page        = { kw = "Page",        pool = "Pages",       area = "Executor",     level = PROGRAM },
+	Preset      = { kw = "Preset",      preset = true,        area = "Preset",       level = PRESETS },
+}
+WR.TYPE_NAMES = { "Sequence", "Group", "Macro", "Preset", "Timecode", "Timer", "World", "Filter", "MAtricks",
+	"Layout", "View", "Appearance", "Page" }
+
+-- Objekt-Adresse und Handle. Presets: preset_pool (z. B. 4) + id -> "Preset 4.12"
+function WR.object(args)
+	local t = WR.TYPES[args.type]
+	if not t then return nil, "Unbekannter Typ: " .. tostring(args.type) end
+	local id, err = WR.ref(args.id, "id")
+	if not id then return nil, err end
+	local pool, addr, perr
+	if t.preset then
+		if not args.preset_pool then return nil, "Bei type='Preset' fehlt preset_pool (z. B. 4 = Color)" end
+		pool, perr = resolvePool("Presets/" .. args.preset_pool)
+		addr = "Preset " .. args.preset_pool .. "." .. id
+	else
+		pool, perr = resolvePool(t.pool)
+		addr = t.kw .. " " .. id
+	end
+	if not pool then return nil, perr end
+	local h = childByRef(pool, type(args.id) == "string" and trim(args.id) or args.id)
+	return { t = t, addr = addr, pool = pool, h = h, id = id }
+end
+
+function WR.readBack(h)
+	if type(h) ~= "userdata" then return nil end
+	local r = brief(h)
+	r.properties = allProps(h, { compact = true })
+	r.children = hCount(h)
+	return r
+end
+
+local function writeSchema(props, required)
+	props.confirm = obj({ type = "boolean", default = false,
+		description = "Muss true sein fuer Loeschen, Ueberschreiben (/Overwrite) und andere gefaehrliche Aktionen" })
+	return obj({ type = "object", properties = obj(props), required = required and arr(required) or nil,
+		additionalProperties = false })
+end
+
+-- ---------------------------------------------------------------- ma3_playback
+-- Handbuch: keyword_goplus, keyword_gominus, keyword_goto, keyword_top, keyword_pause, keyword_off, keyword_on,
+-- keyword_flash, keyword_temp, keyword_kill
+local PLAY_ACTIONS = { go = "Go+", go_back = "Go-", ["goto"] = "Goto", top = "Top", pause = "Pause", off = "Off",
+	on = "On", kill = "Kill" }
+
+registerTool({
+	name = "ma3_playback",
+	title = "Playback steuern",
+	description = "Steuert eine Sequenz oder einen Executor: go (naechste Cue, Go+), go_back (Go-), goto (Cue anspringen, "
+		.. "braucht cue), top (zur ersten Cue), pause, off (beenden), on (starten ohne Cue-Wechsel), kill. "
+		.. "target='sequence' mit id = Nummer/Name, oder target='executor' mit id = Executor-Nummer (z. B. 201) und "
+		.. "optional page. fade = Zeit in Sekunden fuer goto/top. Liefert den Zustand vorher und nachher "
+		.. "(laeuft, aktuelle Cue, Master).",
+	inputSchema = writeSchema({
+		action = obj({ type = "string", enum = arr({ "go", "go_back", "goto", "top", "pause", "off", "on", "kill" }),
+			description = "Aktion" }),
+		target = obj({ type = "string", enum = arr({ "sequence", "executor" }), default = "sequence", description = "Ziel-Art" }),
+		id = obj({ type = arr({ "integer", "string" }), description = "Sequenz-Nummer/-Name bzw. Executor-Nummer" }),
+		page = obj({ type = "integer", minimum = 1, description = "Nur bei target='executor': Page (Standard: aktuelle)" }),
+		cue = obj({ type = "number", minimum = 0, description = "Cue-Nummer fuer goto, z. B. 3 oder 2.5" }),
+		fade = obj({ type = "number", minimum = 0, maximum = 3600, description = "Fade-Zeit in Sekunden (goto/top)" }),
+	}, { "action", "id" }),
+	annotations = obj({ readOnlyHint = false, destructiveHint = false, idempotentHint = false, openWorldHint = false }),
+	minLevel = PLAYBACK,
+	covers = { { "Playback", "U" } },
+	handler = function(args, rights)
+		local kw = PLAY_ACTIONS[args.action]
+		local target = args.target or "sequence"
+		local addr, obj0
+		if target == "executor" then
+			local n = math.tointeger(tonumber(args.id))
+			if not n or n < 1 then return nil, "Bei target='executor' muss id eine Executor-Nummer sein" end
+			addr = WR.execAddr(n, args.page)
+			local e = WR.execHandle(n, args.page)
+			obj0 = e and hGet(e, "Object")
+			if type(obj0) ~= "userdata" then return nil, "Executor " .. n .. " hat kein zugewiesenes Objekt." end
+		else
+			local s, err = findSequence(type(args.id) == "string" and trim(args.id) or args.id)
+			if not s then return nil, err end
+			obj0 = s
+			addr = "Sequence " .. hNo(s)
+		end
+		if args.page and target ~= "executor" then return nil, "page gibt es nur bei target='executor'" end
+		local cmd
+		if args.action == "goto" then
+			if not args.cue then return nil, "goto braucht cue" end
+			cmd = "Goto Cue " .. WR.num(args.cue) .. " " .. addr
+		else
+			if args.cue then return nil, "cue gibt es nur bei action='goto'" end
+			cmd = kw .. " " .. addr
+		end
+		if args.fade then
+			if args.action ~= "goto" and args.action ~= "top" then return nil, "fade gibt es nur bei goto und top" end
+			cmd = cmd .. " Fade " .. WR.num(args.fade)
+		end
+		local before = WR.playState(obj0)
+		local info, err, data = WR.exec(rights, cmd, { minLevel = PLAYBACK, action = args.action, confirm = args.confirm })
+		if not info then return nil, err, data end
+		info.before = before
+		info.after = WR.playState(obj0)
+		return info
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_fader
+-- Handbuch: keyword_fadermaster ("FaderMaster 205 At 50 Fade 5"), keyword_fadertemp, keyword_faderrate ...
+local FADER_KW = { Master = "FaderMaster", X = "FaderX", Temp = "FaderTemp", Rate = "FaderRate", Speed = "FaderSpeed",
+	Time = "FaderTime" }
+
+registerTool({
+	name = "ma3_fader",
+	title = "Fader setzen",
+	description = "Setzt einen Fader eines Executors auf einen Wert in Prozent (0-100): fader = Master (Standard), X, "
+		.. "Temp, Rate, Speed oder Time. exec = Executor-Nummer, page Standard = aktuelle Page, fade = Zeit in Sekunden "
+		.. "(laut Handbuch nur bei Sequenzen und Presets, andere springen). Liefert den Faderwert vorher und nachher.",
+	inputSchema = writeSchema({
+		exec = obj({ type = "integer", minimum = 1, description = "Executor-Nummer, z. B. 201" }),
+		page = obj({ type = "integer", minimum = 1, description = "Page (Standard: aktuelle)" }),
+		value = obj({ type = "number", minimum = 0, maximum = 100, description = "Wert in Prozent" }),
+		fader = obj({ type = "string", enum = arr({ "Master", "X", "Temp", "Rate", "Speed", "Time" }), default = "Master",
+			description = "Welcher Fader" }),
+		fade = obj({ type = "number", minimum = 0, maximum = 3600, description = "Fade-Zeit in Sekunden" }),
+	}, { "exec", "value" }),
+	annotations = obj({ readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = PLAYBACK,
+	covers = { { "Executor", "U" }, { "Playback", "U" } },
+	handler = function(args, rights)
+		local fk = FADER_KW[args.fader or "Master"]
+		local e, page = WR.execHandle(args.exec, args.page)
+		if not page then return nil, "Page nicht gefunden." end
+		local o = e and hGet(e, "Object")
+		if type(o) ~= "userdata" then return nil, "Executor " .. args.exec .. " hat kein zugewiesenes Objekt." end
+		local function cur() return try(function() return o:GetFaderText({ token = fk }) end) end
+		local before = cur()
+		local cmd = fk .. " Page " .. hNo(page) .. "." .. args.exec .. " At " .. WR.num(args.value)
+		if args.fade then cmd = cmd .. " Fade " .. WR.num(args.fade) end
+		local info, err, data = WR.exec(rights, cmd, { minLevel = PLAYBACK, action = "fader", confirm = args.confirm })
+		if not info then return nil, err, data end
+		info.object = brief(o)
+		info.fader = fk
+		info.before = before
+		info.after = cur()
+		return info
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_select / Programmer
+-- Handbuch: keyword_fixture, keyword_group, keyword_at, keyword_attribute, keyword_clear*
+registerTool({
+	name = "ma3_programmer_set",
+	title = "Auswaehlen und Werte setzen",
+	description = "Waehlt Fixtures aus und setzt Werte im Programmer: fixtures = {from, to} (FIDs) oder group = Nummer/Name; "
+		.. "dann entweder value (Prozent, mit optionalem attribute wie 'Dimmer' oder 'Pan') oder preset = {pool, id} "
+		.. "(z. B. pool 4, id 1 -> 'At Preset 4.1'). clear_first leert vorher den Programmer. Ohne value/preset wird nur "
+		.. "ausgewaehlt. Ergebnis: die gesendeten Befehle und die Selection danach.",
+	inputSchema = writeSchema({
+		fixtures = obj({ type = "object", description = "FID-Bereich {from, to}; to optional",
+			properties = obj({ from = obj({ type = "integer", minimum = 1 }), to = obj({ type = "integer", minimum = 1 }) }) }),
+		group = obj({ type = arr({ "integer", "string" }), description = "Gruppe (Nummer oder Name) statt fixtures" }),
+		attribute = obj({ type = "string", description = "Attribut fuer value, z. B. 'Dimmer', 'Pan', 'ColorRGB_R' (Standard: Dimmer)" }),
+		value = obj({ type = "number", minimum = -100000, maximum = 100000, description = "Wert (bei Dimmer Prozent)" }),
+		preset = obj({ type = "object", description = "Preset {pool, id}, z. B. {pool: 4, id: 1}",
+			properties = obj({ pool = obj({ type = "integer", minimum = 1 }), id = obj({ type = arr({ "integer", "string" }) }) }) }),
+		clear_first = obj({ type = "boolean", default = false, description = "Vorher 'ClearAll' (Programmer leeren)" }),
+	}),
+	annotations = obj({ readOnlyHint = false, destructiveHint = false, idempotentHint = false, openWorldHint = false }),
+	minLevel = PROGRAM,
+	covers = { { "Programmer", "U" } },
+	handler = function(args, rights)
+		local cmds = {}
+		if args.clear_first then cmds[#cmds + 1] = "ClearAll" end
+		local sel
+		if args.fixtures then
+			local a, b = math.tointeger(args.fixtures.from), math.tointeger(args.fixtures.to)
+			if not a or a < 1 then return nil, "fixtures.from muss eine FID >= 1 sein" end
+			if b and b < a then return nil, "fixtures.to muss >= from sein" end
+			sel = "Fixture " .. a .. ((b and b ~= a) and (" Thru " .. b) or "")
+			if args.group ~= nil then return nil, "Entweder fixtures oder group, nicht beides" end
+		elseif args.group ~= nil then
+			local g, err = WR.ref(args.group, "group")
+			if not g then return nil, err end
+			sel = "Group " .. g
+		end
+		if args.value ~= nil and args.preset then return nil, "Entweder value oder preset, nicht beides" end
+		local setPart
+		if args.value ~= nil then
+			if args.attribute then
+				local an = trim(args.attribute)
+				if not an:match("^[%w_]+$") then return nil, "attribute darf nur Buchstaben, Ziffern und _ enthalten" end
+				setPart = 'Attribute "' .. an .. '" At ' .. WR.num(args.value)
+			else
+				setPart = "At " .. WR.num(args.value)
+			end
+		elseif args.preset then
+			local pp = math.tointeger(args.preset.pool)
+			local pid, err = WR.ref(args.preset.id, "preset.id")
+			if not pp or not pid then return nil, err or "preset.pool fehlt" end
+			setPart = "At Preset " .. pp .. "." .. pid
+		elseif args.attribute then
+			return nil, "attribute nur zusammen mit value"
+		end
+		if not sel and not setPart then return nil, "Nichts zu tun: fixtures/group und/oder value/preset angeben" end
+		if sel and setPart and not args.attribute then cmds[#cmds + 1] = sel .. " " .. setPart
+		else
+			if sel then cmds[#cmds + 1] = sel end
+			if setPart then cmds[#cmds + 1] = setPart end
+		end
+		local done = arr()
+		for _, c in ipairs(cmds) do
+			local info, err, data = WR.exec(rights, c, { minLevel = PROGRAM, action = "programmer", confirm = args.confirm })
+			if not info then return nil, err, obj({ done = done, failed = data }) end
+			done[#done + 1] = info
+		end
+		return obj({ commands = done, selection_count = try(SelectionCount) })
+	end,
+})
+
+registerTool({
+	name = "ma3_clear",
+	title = "Programmer leeren",
+	description = "Leert Selection und/oder Programmer: mode = clear (wie die Clear-Taste: erst Selection, dann aktive Werte, "
+		.. "dann alles), selection (ClearSelection), active (ClearActive) oder all (ClearAll).",
+	inputSchema = writeSchema({
+		mode = obj({ type = "string", enum = arr({ "clear", "selection", "active", "all" }), default = "all", description = "Art" }),
+	}),
+	annotations = obj({ readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = PROGRAM,
+	covers = { { "Programmer", "D" } },
+	handler = function(args, rights)
+		local cmd = ({ clear = "Clear", selection = "ClearSelection", active = "ClearActive", all = "ClearAll" })[args.mode or "all"]
+		local info, err, data = WR.exec(rights, cmd, { minLevel = PROGRAM, action = "clear", confirm = args.confirm })
+		if not info then return nil, err, data end
+		info.selection_count = try(SelectionCount)
+		return info
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_object (Pool-Objekte)
+-- Handbuch: keyword_store (Optionen /Merge /Overwrite /Remove), keyword_label, keyword_delete, keyword_copy,
+-- keyword_move. Store auf ein bestehendes Objekt oeffnet sonst ein Popup -> dann ist option Pflicht.
+local OBJ_COVERS = {}
+do
+	local seen = {}
+	for _, tn in ipairs(WR.TYPE_NAMES) do
+		local a = WR.TYPES[tn].area
+		if not seen[a] then seen[a] = true; OBJ_COVERS[#OBJ_COVERS + 1] = { a, "CUD" } end
+	end
+end
+
+registerTool({
+	name = "ma3_object",
+	title = "Pool-Objekt anlegen/aendern/loeschen",
+	description = "Legt Pool-Objekte an oder aendert/loescht sie: action = store (speichert den Programmer bzw. legt ein "
+		.. "leeres Objekt an; bei bestehendem Objekt option merge/overwrite/remove noetig, overwrite/remove nur mit "
+		.. "confirm=true), label (umbenennen, name), delete (confirm=true), copy / move (nach to_id; Ziel muss frei sein, "
+		.. "sonst confirm=true und option). type = Sequence, Group, Macro, Preset (dann preset_pool), Timecode, Timer, "
+		.. "World, Filter, MAtricks, Layout, View, Appearance, Page. Liefert das Objekt vorher und nachher.",
+	inputSchema = writeSchema({
+		action = obj({ type = "string", enum = arr({ "store", "label", "delete", "copy", "move" }), description = "Aktion" }),
+		type = obj({ type = "string", enum = arr(WR.TYPE_NAMES), description = "Objekt-Typ" }),
+		id = obj({ type = arr({ "integer", "string" }), description = "Nummer (oder Name bei label/delete/copy/move)" }),
+		preset_pool = obj({ type = "integer", minimum = 1, maximum = 99, description = "Nur bei Preset: Preset-Pool, z. B. 4 = Color" }),
+		name = obj({ type = "string", description = "Name fuer store/label" }),
+		to_id = obj({ type = "integer", minimum = 1, description = "Ziel-Nummer fuer copy/move" }),
+		option = obj({ type = "string", enum = arr({ "merge", "overwrite", "remove" }),
+			description = "Store/Copy auf bestehendes Objekt: merge, overwrite oder remove" }),
+	}, { "action", "type", "id" }),
+	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = false }),
+	minLevel = PRESETS,
+	levelText = "Presets fuer Presets, sonst Program",
+	covers = OBJ_COVERS,
+	handler = function(args, rights)
+		local o, err = WR.object(args)
+		if not o then return nil, err end
+		local before = WR.readBack(o.h)
+		local cmd, needConfirm
+		local act = args.action
+		local opt = args.option and ({ merge = " /Merge", overwrite = " /Overwrite", remove = " /Remove" })[args.option] or ""
+		if act == "store" then
+			if type(args.id) ~= "number" and not tostring(args.id):match("^%s*%d+%s*$") then return nil, "store braucht eine Nummer als id" end
+			if o.h and opt == "" then
+				return nil, o.addr .. " gibt es schon (" .. tostring(hName(o.h)) .. "). option merge, overwrite oder remove angeben."
+			end
+			cmd = "Store " .. o.addr
+			if args.name then
+				local n, nerr = WR.name(args.name)
+				if not n then return nil, nerr end
+				cmd = cmd .. " " .. n
+			end
+			cmd = cmd .. opt
+			if args.option == "overwrite" or args.option == "remove" then needConfirm = "ueberschreibt/entfernt Inhalt" end
+		else
+			if not o.h then return nil, o.addr .. " gibt es nicht." end
+			if act == "label" then
+				local n, nerr = WR.name(args.name)
+				if not n then return nil, nerr end
+				cmd = "Label " .. o.addr .. " " .. n
+			elseif act == "delete" then
+				cmd = "Delete " .. o.addr .. " /NoConfirmation"
+				needConfirm = "loescht das Objekt"
+			else
+				if not args.to_id then return nil, act .. " braucht to_id" end
+				local dest = WR.object({ type = args.type, id = args.to_id, preset_pool = args.preset_pool })
+				local verb = act == "copy" and "Copy " or "Move "
+				local to = o.t.preset and (args.preset_pool .. "." .. args.to_id) or tostring(args.to_id)
+				cmd = verb .. o.addr .. " At " .. (o.t.preset and ("Preset " .. to) or to)
+				if dest and dest.h then
+					if opt == "" then return nil, "Ziel " .. dest.addr .. " ist belegt (" .. tostring(hName(dest.h)) .. "). option angeben." end
+					cmd = cmd .. opt
+					needConfirm = "ueberschreibt das Ziel " .. dest.addr
+				end
+				if act == "copy" then cmd = cmd .. (opt == "" and " /NoConfirmation" or "") end
+			end
+		end
+		local info, xerr, data = WR.exec(rights, cmd, { minLevel = o.t.level, action = act, confirm = args.confirm,
+			needConfirm = needConfirm })
+		if not info then return nil, xerr, data end
+		info.before = before
+		local after = WR.object({ type = args.type, id = (act == "copy" or act == "move") and args.to_id or args.id,
+			preset_pool = args.preset_pool })
+		if act == "label" and after and not after.h then after = WR.object({ type = args.type, id = trim(args.name), preset_pool = args.preset_pool }) end
+		info.after = after and WR.readBack(after.h) or nil
+		if act == "delete" then info.deleted = (after == nil or after.h == nil) end
+		if act == "move" then local src = WR.object(args); info.source_empty = (src and src.h == nil) end
+		return info
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_cue
+-- Handbuch: store_cues, keyword_store, keyword_update, keyword_label, keyword_delete, keyword_set
+-- (Set Cue 1 Property "CueFade" 3)
+local CUE_TIMING = { fade = "CueInFade", out_fade = "CueOutFade", delay = "CueInDelay", out_delay = "CueOutDelay" }
+local TRIG_TYPES = { "Go", "Time", "Follow", "Sound", "BPM", "Timecode" }
+
+registerTool({
+	name = "ma3_cue",
+	title = "Cue anlegen/aendern/loeschen",
+	description = "Cues einer Sequenz: action = store (Programmer als neue Cue speichern; bestehende Cue nur mit option "
+		.. "merge/overwrite/remove), update (aktive Werte in die Cue uebernehmen, Update /Merge), label (name), delete "
+		.. "(confirm=true), timing (fade/out_fade/delay/out_delay in Sekunden), trigger (trig_type Go/Time/Follow/... und "
+		.. "trig_time). sequence = Nummer/Name, cue = Cue-Nummer. Liefert die Cue vorher und nachher.",
+	inputSchema = writeSchema({
+		action = obj({ type = "string", enum = arr({ "store", "update", "label", "delete", "timing", "trigger" }), description = "Aktion" }),
+		sequence = obj({ type = arr({ "integer", "string" }), description = "Sequenz-Nummer oder -Name" }),
+		cue = obj({ type = "number", minimum = 0, description = "Cue-Nummer, z. B. 1 oder 2.5" }),
+		name = obj({ type = "string", description = "Name fuer store/label" }),
+		option = obj({ type = "string", enum = arr({ "merge", "overwrite", "remove" }), description = "Store auf bestehende Cue" }),
+		fade = obj({ type = "number", minimum = 0, maximum = 3600, description = "In-Fade (CueInFade) in s" }),
+		out_fade = obj({ type = "number", minimum = 0, maximum = 3600, description = "Out-Fade (CueOutFade) in s" }),
+		delay = obj({ type = "number", minimum = 0, maximum = 3600, description = "In-Delay (CueInDelay) in s" }),
+		out_delay = obj({ type = "number", minimum = 0, maximum = 3600, description = "Out-Delay (CueOutDelay) in s" }),
+		trig_type = obj({ type = "string", enum = arr(TRIG_TYPES), description = "Trigger-Art" }),
+		trig_time = obj({ type = "number", minimum = 0, maximum = 3600, description = "Trigger-Zeit in s (bei Time/Follow)" }),
+	}, { "action", "sequence", "cue" }),
+	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = false }),
+	minLevel = PROGRAM,
+	covers = { { "Cue", "CUD" } },
+	handler = function(args, rights)
+		local seq, err = findSequence(type(args.sequence) == "string" and trim(args.sequence) or args.sequence)
+		if not seq then return nil, err end
+		local sAddr = "Sequence " .. hNo(seq)
+		local cAddr = "Cue " .. WR.num(args.cue) .. " " .. sAddr
+		local cue = WR.findCue(seq, args.cue)
+		local function rb(c)
+			if not c then return nil end
+			return obj({ number = cueNumber(c), name = hName(c) and tostring(hName(c)) or nil, properties = allProps(c, { compact = true }) })
+		end
+		local before = rb(cue)
+		local act = args.action
+		local cmds, needConfirm = {}, nil
+		if act == "store" then
+			local opt = args.option and ({ merge = " /Merge", overwrite = " /Overwrite", remove = " /Remove" })[args.option] or ""
+			if cue and opt == "" then return nil, "Cue " .. WR.num(args.cue) .. " gibt es schon. option merge, overwrite oder remove angeben." end
+			local c = "Store " .. cAddr
+			if args.name then local n, e = WR.name(args.name); if not n then return nil, e end; c = c .. " " .. n end
+			cmds[1] = c .. opt
+			if args.option == "overwrite" or args.option == "remove" then needConfirm = "ueberschreibt/entfernt Cue-Inhalt" end
+		else
+			if not cue then return nil, "Cue " .. WR.num(args.cue) .. " gibt es in " .. sAddr .. " nicht." end
+			if act == "update" then
+				cmds[1] = "Update " .. cAddr .. " /Merge"
+			elseif act == "label" then
+				local n, e = WR.name(args.name); if not n then return nil, e end
+				cmds[1] = "Label " .. cAddr .. " " .. n
+			elseif act == "delete" then
+				cmds[1] = "Delete " .. cAddr .. " /NoConfirmation"
+				needConfirm = "loescht die Cue"
+			elseif act == "timing" then
+				for k, prop in pairs(CUE_TIMING) do
+					if args[k] ~= nil then cmds[#cmds + 1] = "Set " .. cAddr .. ' Property "' .. prop .. '" ' .. WR.num(args[k]) end
+				end
+				table.sort(cmds)
+				if #cmds == 0 then return nil, "timing braucht fade, out_fade, delay und/oder out_delay" end
+			elseif act == "trigger" then
+				if args.trig_type then cmds[#cmds + 1] = "Set " .. cAddr .. ' Property "TrigType" "' .. args.trig_type .. '"' end
+				if args.trig_time ~= nil then cmds[#cmds + 1] = "Set " .. cAddr .. ' Property "TrigTime" ' .. WR.num(args.trig_time) end
+				if #cmds == 0 then return nil, "trigger braucht trig_type und/oder trig_time" end
+			end
+		end
+		local done = arr()
+		for _, c in ipairs(cmds) do
+			local info, xerr, data = WR.exec(rights, c, { minLevel = PROGRAM, action = act, confirm = args.confirm, needConfirm = needConfirm })
+			if not info then return nil, xerr, obj({ done = done, failed = data }) end
+			done[#done + 1] = info
+		end
+		local after = WR.findCue(seq, args.cue)
+		local res = obj({ sequence = brief(seq), commands = done, before = before, after = rb(after) })
+		if act == "delete" then res.deleted = after == nil end
+		return res
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_set_property
+-- Handbuch: keyword_set (Set Sequence 8 Property "Priority" "HTP")
+registerTool({
+	name = "ma3_set_property",
+	title = "Eigenschaft setzen",
+	description = "Setzt eine Eigenschaft eines Pool-Objekts per 'Set <Objekt> Property \"<Name>\" <Wert>', z. B. Sequenz "
+		.. "'Priority' = 'HTP', 'Tracking' = 'No', Appearance 'Color'. type/id/preset_pool wie bei ma3_object; property "
+		.. "= Eigenschaftsname (siehe ma3_get_pool_item / ma3_get_object all_properties), value = Text oder Zahl. "
+		.. "Liefert den Wert vorher und nachher.",
+	inputSchema = writeSchema({
+		type = obj({ type = "string", enum = arr(WR.TYPE_NAMES), description = "Objekt-Typ" }),
+		id = obj({ type = arr({ "integer", "string" }), description = "Nummer oder Name" }),
+		preset_pool = obj({ type = "integer", minimum = 1, maximum = 99, description = "Nur bei Preset" }),
+		property = obj({ type = "string", description = "Eigenschaft, z. B. 'Priority'" }),
+		value = obj({ type = arr({ "string", "number", "boolean" }), description = "Neuer Wert" }),
+	}, { "type", "id", "property", "value" }),
+	annotations = obj({ readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+	minLevel = PRESETS,
+	levelText = "Presets fuer Presets, sonst Program",
+	covers = { { "Sequence", "U" }, { "Appearance", "U" }, { "Timer", "U" }, { "Timecode", "U" } },
+	handler = function(args, rights)
+		local o, err = WR.object(args)
+		if not o then return nil, err end
+		if not o.h then return nil, o.addr .. " gibt es nicht." end
+		local p = trim(args.property)
+		if not p:match("^[%a][%w_]*$") then return nil, "property darf nur Buchstaben, Ziffern und _ enthalten" end
+		if isSecretProperty(p) then return nil, "Diese Eigenschaft ist gesperrt (Passwort/Geheimnis)." end
+		local v = args.value
+		local vs
+		if type(v) == "boolean" then vs = v and '"Yes"' or '"No"'
+		elseif type(v) == "number" then vs = WR.num(v)
+		else
+			v = tostring(v)
+			if v:find('["%c]') or #v > 128 then return nil, "value darf keine Anfuehrungszeichen/Steuerzeichen enthalten (max. 128 Zeichen)" end
+			vs = '"' .. v .. '"'
+		end
+		local before = val(o.h, p)
+		local cmd = "Set " .. o.addr .. ' Property "' .. p .. '" ' .. vs
+		local info, xerr, data = WR.exec(rights, cmd, { minLevel = o.t.level, action = "set", confirm = args.confirm })
+		if not info then return nil, xerr, data end
+		info.property = p
+		info.before = before
+		info.after = val(o.h, p)
+		return info
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_macro (Zeilen schreiben)
+-- Makrozeilen werden erst beim Ausfuehren des Makros aktiv (Ausfuehren = Admin). Anlegen/Bearbeiten = Program.
+registerTool({
+	name = "ma3_macro",
+	title = "Makro anlegen",
+	description = "Legt ein Makro mit Befehlszeilen an (oder ersetzt dessen Zeilen mit replace=true und confirm=true): "
+		.. "id = Makro-Nummer, name optional, lines = Liste von Befehlen (je max. 255 Zeichen, ohne doppelte "
+		.. "Anfuehrungszeichen). Das Makro wird NICHT ausgefuehrt; Ausfuehren braucht Admin (ma3_command 'Go+ Macro n'). "
+		.. "Liefert die gespeicherten Zeilen.",
+	inputSchema = writeSchema({
+		id = obj({ type = "integer", minimum = 1, description = "Makro-Nummer" }),
+		name = obj({ type = "string", description = "Name" }),
+		lines = obj({ type = "array", items = obj({ type = "string" }), description = "Befehlszeilen" }),
+		replace = obj({ type = "boolean", default = false, description = "Bestehendes Makro ersetzen (braucht confirm=true)" }),
+	}, { "id", "lines" }),
+	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = false }),
+	minLevel = PROGRAM,
+	covers = { { "Macro", "CU" } },
+	handler = function(args, rights)
+		if #args.lines == 0 or #args.lines > 100 then return nil, "lines braucht 1 bis 100 Zeilen" end
+		for i, l in ipairs(args.lines) do
+			if l:find('["%c]') or #l > 255 or trim(l) == "" then
+				return nil, "Zeile " .. i .. " ist leer, zu lang oder enthaelt Anfuehrungszeichen/Steuerzeichen"
+			end
+		end
+		local pool = childByName(try(DataPool), "Macros")
+		local m = childByNo(pool, args.id)
+		local done = arr()
+		local function run(c, extra)
+			local info, xerr, data = WR.exec(rights, c, { minLevel = PROGRAM, action = "macro", confirm = args.confirm, needConfirm = extra })
+			if not info then return nil, xerr, data end
+			done[#done + 1] = info
+			return info
+		end
+		if m then
+			if not args.replace then return nil, "Makro " .. args.id .. " gibt es schon (" .. tostring(hName(m)) .. "). replace=true und confirm=true zum Ersetzen." end
+			local ok, e, d = run("Delete Macro " .. args.id .. " /NoConfirmation", "ersetzt Makro " .. args.id)
+			if not ok then return nil, e, d end
+		end
+		local c = "Store Macro " .. args.id
+		if args.name then local n, e = WR.name(args.name); if not n then return nil, e end; c = c .. " " .. n end
+		local ok, e, d = run(c)
+		if not ok then return nil, e, d end
+		m = childByNo(pool, args.id)
+		if not m then return nil, "Makro wurde nicht angelegt.", obj({ commands = done }) end
+		-- Zeilen per Objekt-API anlegen: Append() erzeugt eine MacroLine, Set("Command") setzt den Befehl
+		local okL, lerr = pcall(function()
+			while hCount(m) > 0 do m:Delete(1) end
+			for _, l in ipairs(args.lines) do
+				local line = m:Append()
+				line:Set("Command", l)
+			end
+		end)
+		local lines = arr()
+		for i = 1, hCount(m) do local l = hPtr(m, i); if l then lines[#lines + 1] = val(l, "Command") or "" end end
+		if not okL then return nil, "Makro angelegt, Zeilen fehlgeschlagen: " .. tostring(lerr), obj({ commands = done, lines = lines }) end
+		return obj({ macro = brief(m), commands = done, lines = lines })
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_assign
+-- Handbuch: keyword_assign ("Assign Macro 2 At Page 1.402", "Assign Appearance 3 At Group 5")
+registerTool({
+	name = "ma3_assign",
+	title = "Zuweisen",
+	description = "Weist ein Objekt einem Executor zu (Assign <Objekt> At Page p.e) oder eine Appearance einem Pool-Objekt. "
+		.. "type/id = Quelle (Sequence, Group, Macro, Preset mit preset_pool, Timecode, Timer, World, Filter, MAtricks, "
+		.. "View, Appearance ...). Ziel: exec (+ page, Standard aktuelle) oder target_type/target_id. Ein belegter "
+		.. "Executor wird nur mit confirm=true neu belegt. unassign=true entfernt die Zuweisung (Assign Off ... , confirm=true).",
+	inputSchema = writeSchema({
+		type = obj({ type = "string", enum = arr(WR.TYPE_NAMES), description = "Quell-Typ" }),
+		id = obj({ type = arr({ "integer", "string" }), description = "Quell-Nummer oder -Name" }),
+		preset_pool = obj({ type = "integer", minimum = 1, maximum = 99, description = "Nur bei Preset" }),
+		exec = obj({ type = "integer", minimum = 1, description = "Ziel-Executor, z. B. 201" }),
+		page = obj({ type = "integer", minimum = 1, description = "Ziel-Page (Standard: aktuelle)" }),
+		target_type = obj({ type = "string", enum = arr(WR.TYPE_NAMES), description = "Ziel-Typ (statt exec), z. B. Group" }),
+		target_id = obj({ type = arr({ "integer", "string" }), description = "Ziel-Nummer/-Name" }),
+		unassign = obj({ type = "boolean", default = false, description = "Zuweisung entfernen (Assign Off)" }),
+	}, { "type", "id" }),
+	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = true, openWorldHint = false }),
+	minLevel = PROGRAM,
+	covers = { { "Executor", "U" } },
+	handler = function(args, rights)
+		local o, err = WR.object(args)
+		if not o then return nil, err end
+		if not o.h then return nil, o.addr .. " gibt es nicht." end
+		local dest, destH, needConfirm, before
+		if args.exec then
+			if args.target_type then return nil, "Entweder exec oder target_type" end
+			local e, page = WR.execHandle(args.exec, args.page)
+			if not page then return nil, "Page nicht gefunden." end
+			dest = "Page " .. hNo(page) .. "." .. args.exec
+			local cur = e and hGet(e, "Object")
+			before = type(cur) == "userdata" and brief(cur) or nil
+			if before and not args.unassign then needConfirm = "belegt " .. dest .. " neu (bisher " .. tostring(before.name) .. ")" end
+			destH = function() local e2 = WR.execHandle(args.exec, hNo(page)); local x = e2 and hGet(e2, "Object"); return type(x) == "userdata" and brief(x) or nil end
+		elseif args.target_type then
+			local t, terr = WR.object({ type = args.target_type, id = args.target_id, preset_pool = args.preset_pool })
+			if not t then return nil, terr end
+			if not t.h then return nil, t.addr .. " gibt es nicht." end
+			dest = t.addr
+			destH = function() return WR.readBack(t.h) end
+			before = destH()
+		else
+			return nil, "Ziel fehlt: exec oder target_type/target_id"
+		end
+		if args.unassign then needConfirm = "entfernt die Zuweisung" end
+		local cmd = "Assign " .. (args.unassign and "Off " or "") .. o.addr .. " At " .. dest
+		local info, xerr, data = WR.exec(rights, cmd, { minLevel = PROGRAM, action = "assign", confirm = args.confirm, needConfirm = needConfirm })
+		if not info then return nil, xerr, data end
+		info.before = before
+		info.after = destH()
+		return info
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_patch (Fixtures)
+-- Adresse aendern ueber die Fixture-Eigenschaft "Patch" (Set Fixture 101 Property "Patch" "2.001"), Name per Label.
+-- Neue Fixtures anlegen (Fixture-Typ, Mode) bleibt dem Patch-Menue bzw. ma3_command vorbehalten.
+registerTool({
+	name = "ma3_patch",
+	title = "Patch aendern",
+	description = "Aendert gepatchte Fixtures: action = address (DMX-Adresse setzen, address = 'Universum.Adresse' wie "
+		.. "'2.001'), unpatch (Adresse entfernen, confirm=true), label (name), delete (Fixture loeschen, confirm=true). "
+		.. "fid = Fixture-ID. Neue Fixtures anlegen geht weiterhin im Patch-Menue. Liefert die Fixture vorher und nachher.",
+	inputSchema = writeSchema({
+		action = obj({ type = "string", enum = arr({ "address", "unpatch", "label", "delete" }), description = "Aktion" }),
+		fid = obj({ type = "integer", minimum = 1, description = "Fixture-ID" }),
+		address = obj({ type = "string", description = "DMX-Adresse 'Universum.Adresse', z. B. '2.001'" }),
+		name = obj({ type = "string", description = "Name fuer label" }),
+	}, { "action", "fid" }),
+	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = false }),
+	minLevel = SETUP,
+	covers = { { "Patch/Fixture", "UD" } },
+	handler = function(args, rights)
+		local f = findFixture(args.fid)
+		if not f then return nil, "Fixture " .. args.fid .. " nicht gefunden." end
+		local function rb(h) if not h then return nil end
+			return obj({ fid = args.fid, name = hName(h) and tostring(hName(h)) or nil, patch = val(h, "Patch") }) end
+		local before = rb(f)
+		local addr = "Fixture " .. args.fid
+		local cmd, needConfirm
+		if args.action == "address" then
+			local u, a = tostring(args.address or ""):match("^%s*(%d+)%.(%d+)%s*$")
+			u, a = tonumber(u), tonumber(a)
+			if not u or u < 1 or u > 1024 or a < 1 or a > 512 then return nil, "address muss 'Universum.Adresse' sein, z. B. '2.001' (1-1024 . 1-512)" end
+			cmd = "Set " .. addr .. ' Property "Patch" "' .. u .. "." .. string.format("%03d", a) .. '"'
+			if before.patch and before.patch ~= "" then needConfirm = "verschiebt die Fixture von " .. before.patch end
+		elseif args.action == "unpatch" then
+			cmd = "Set " .. addr .. ' Property "Patch" ""'
+			needConfirm = "entfernt die DMX-Adresse"
+		elseif args.action == "label" then
+			local n, e = WR.name(args.name); if not n then return nil, e end
+			cmd = "Label " .. addr .. " " .. n
+		else
+			cmd = "Delete " .. addr .. " /NoConfirmation"
+			needConfirm = "loescht die Fixture aus dem Patch"
+		end
+		local info, xerr, data = WR.exec(rights, cmd, { minLevel = SETUP, action = args.action, confirm = args.confirm, needConfirm = needConfirm })
+		if not info then return nil, xerr, data end
+		info.before = before
+		local after = findFixture(args.fid)
+		info.after = rb(after)
+		if args.action == "delete" then info.deleted = after == nil end
+		return info
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_oops
+registerTool({
+	name = "ma3_oops",
+	title = "Rueckgaengig (Oops)",
+	description = "Macht die letzte Aktion rueckgaengig (Oops/Undo), wie die Oops-Taste. Welche Aktion das ist, laesst sich "
+		.. "ueber die Lua-API nicht lesen; daher mit Bedacht einsetzen.",
+	inputSchema = writeSchema({}),
+	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = false }),
+	minLevel = PROGRAM,
+	covers = { { "Programmer", "U" } },
+	handler = function(args, rights)
+		return WR.exec(rights, "Oops", { minLevel = PROGRAM, action = "oops", confirm = args.confirm })
+	end,
+})
+
+-- ---------------------------------------------------------------- ma3_save_show
+registerTool({
+	name = "ma3_save_show",
+	title = "Show speichern",
+	description = "Speichert die geladene Show (SaveShow) unter ihrem aktuellen Namen. Nur mit confirm=true. Neue Show, "
+		.. "Show laden und Speichern unter anderem Namen bleiben bewusst ma3_command vorbehalten.",
+	inputSchema = writeSchema({}),
+	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = true, openWorldHint = false }),
+	minLevel = ADMIN,
+	covers = { { "Showfile", "U" } },
+	handler = function(args, rights)
+		local info, err, data = WR.exec(rights, "SaveShow", { minLevel = ADMIN, action = "save", confirm = args.confirm,
+			needConfirm = "speichert die Show und ueberschreibt die Datei" })
+		if not info then return nil, err, data end
+		info.showfile_status = try(GetShowFileStatus)
+		info.unsaved_changes = try(NeedShowSave)
+		return info
+	end,
+})
+
 local function toolDescription(t)
 	return t.description .. " Mindest-Rechtestufe: " .. (t.levelText or levelName(t.minLevel or ADMIN)) .. "."
 end
@@ -2339,6 +3111,8 @@ local OP_TEXT = { C = "Create", R = "Read", U = "Update", D = "Delete" }
 local NOTES = {
 	{ id = "generic", title = "Nur generisch ueber ma3_command",
 		text = "Die Operation geht ueber die Befehlszeile (ma3_command), mit Rechtepruefung und confirm-Schutz. grandMA3 meldet dabei nur OK oder einen Fehler zurueck; ein eigenes Tool mit strukturiertem Ergebnis gibt es dafuer noch nicht." },
+	{ id = "untested_write", title = "Schreib-Tools oberhalb Playback noch nicht echt getestet",
+		text = "Die Tools ab Stufe Presets/Program/Setup (ma3_object, ma3_cue, ma3_set_property, ma3_macro, ma3_assign, ma3_programmer_set, ma3_clear, ma3_patch, ma3_oops) sind bisher nur auf Ablehnung durch die Rechtepruefung getestet, weil der User MCP Playback-Rechte hat." },
 	{ id = "na", title = "Fachlich nicht vorgesehen",
 		text = "Fuer diesen Bereich gibt es die Operation nicht, z. B. Playback-Zustand anlegen/loeschen, System-Info aendern oder eine Suche loeschen." },
 	{ id = "programmer_values", title = "Programmer-Werte nicht lesbar",
