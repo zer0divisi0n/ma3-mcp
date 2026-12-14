@@ -2391,7 +2391,7 @@ WR.TYPES = {
 	Filter      = { kw = "Filter",      pool = "Filters",     area = "World/Filter", level = PROGRAM },
 	MAtricks    = { kw = "MAtricks",    pool = "MAtricks",    area = "MAtricks",     level = PROGRAM },
 	Layout      = { kw = "Layout",      pool = "Layouts",     area = "View/Layout",  level = PROGRAM },
-	View        = { kw = "View",        pool = "Views",       area = "View/Layout",  level = PROGRAM },
+	View        = { kw = "View",        pool = "Views",       area = "View/Layout",  level = PROGRAM, noStore = true },
 	Appearance  = { kw = "Appearance",  pool = "Appearances", area = "Appearance",   level = PROGRAM },
 	Page        = { kw = "Page",        pool = "Pages",       area = "Executor",     level = PROGRAM },
 	Preset      = { kw = "Preset",      preset = true,        area = "Preset",       level = PRESETS },
@@ -2509,7 +2509,7 @@ registerTool({
 	title = "Fader setzen",
 	description = "Setzt einen Fader eines Executors auf einen Wert in Prozent (0-100): fader = Master (Standard), X, "
 		.. "Temp, Rate, Speed oder Time. exec = Executor-Nummer, page Standard = aktuelle Page, fade = Zeit in Sekunden "
-		.. "(laut Handbuch nur bei Sequenzen und Presets, andere springen). Liefert den Faderwert vorher und nachher.",
+		.. "(nur Master; laut Handbuch nur bei Sequenzen und Presets, andere springen). Liefert den Faderwert vorher und nachher.",
 	inputSchema = writeSchema({
 		exec = obj({ type = "integer", minimum = 1, description = "Executor-Nummer, z. B. 201" }),
 		page = obj({ type = "integer", minimum = 1, description = "Page (Standard: aktuelle)" }),
@@ -2529,10 +2529,22 @@ registerTool({
 		if type(o) ~= "userdata" then return nil, "Executor " .. args.exec .. " hat kein zugewiesenes Objekt." end
 		local function cur() return try(function() return o:GetFaderText({ token = fk }) end) end
 		local before = cur()
-		local cmd = fk .. " Page " .. hNo(page) .. "." .. args.exec .. " At " .. WR.num(args.value)
-		if args.fade then cmd = cmd .. " Fade " .. WR.num(args.fade) end
-		local info, err, data = WR.exec(rights, cmd, { minLevel = PLAYBACK, action = "fader", confirm = args.confirm })
-		if not info then return nil, err, data end
+		local info
+		if fk == "FaderMaster" then
+			local cmd = fk .. " Page " .. hNo(page) .. "." .. args.exec .. " At " .. WR.num(args.value)
+			if args.fade then cmd = cmd .. " Fade " .. WR.num(args.fade) end
+			local err, data
+			info, err, data = WR.exec(rights, cmd, { minLevel = PLAYBACK, action = "fader", confirm = args.confirm })
+			if not info then return nil, err, data end
+		else
+			-- Test 2.5.0.3: "FaderTemp Page 1.201 At 20" usw. bewegt den Master statt des genannten Faders ->
+			-- andere Fader ueber die Objekt-API (lua_object_setfader)
+			if args.fade then return nil, "fade gibt es nur fuer den Master-Fader" end
+			local ok, e = pcall(function() o:SetFader({ value = args.value, token = fk }) end)
+			if not ok then return nil, "SetFader fehlgeschlagen: " .. tostring(e) end
+			pcall(coroutine.yield, 0.2)
+			info = obj({ method = "SetFader", token = fk, value = args.value, mcp_rights = rights.name, required_level = "Playback" })
+		end
 		info.object = brief(o)
 		info.fader = fk
 		info.before = before
@@ -2674,6 +2686,9 @@ registerTool({
 		local act = args.action
 		local opt = args.option and ({ merge = " /Merge", overwrite = " /Overwrite", remove = " /Remove" })[args.option] or ""
 		if act == "store" then
+			-- "Store View n" oeffnet in grandMA3 einen Dialog (Bildschirm waehlen) und blockiert Cmd() bis zur
+			-- Bedienung am Pult (Test 2.5.0.3) -> Views nur ueber die Oberflaeche speichern
+			if o.t.noStore then return nil, "store ist fuer " .. args.type .. " nicht moeglich (grandMA3 fragt per Dialog nach dem Bildschirm). Views in der Oberflaeche speichern; label/delete/copy/move gehen." end
 			if type(args.id) ~= "number" and not tostring(args.id):match("^%s*%d+%s*$") then return nil, "store braucht eine Nummer als id" end
 			if o.h and opt == "" then
 				return nil, o.addr .. " gibt es schon (" .. tostring(hName(o.h)) .. "). option merge, overwrite oder remove angeben."
@@ -3109,7 +3124,7 @@ local NOTES = {
 	{ id = "generic", title = "Nur generisch ueber ma3_command",
 		text = "Die Operation geht ueber die Befehlszeile (ma3_command), mit Rechtepruefung und confirm-Schutz. grandMA3 meldet dabei nur OK oder einen Fehler zurueck; ein eigenes Tool mit strukturiertem Ergebnis gibt es dafuer noch nicht." },
 	{ id = "untested_write", title = "Teststand der Schreib-Tools",
-		text = "Echt getestet in einer Show-Kopie (2.5.0.3): ma3_playback, ma3_fader, ma3_programmer_set, ma3_clear, ma3_cue (alle Aktionen), ma3_set_property, ma3_object (store/label/delete/copy/move fuer Sequence, Group, Preset, Macro, Page, Appearance), ma3_macro, ma3_assign (Executor, Appearance, Executor leeren), ma3_patch label. Nicht echt getestet: ma3_patch address/unpatch/delete (nur Ablehnung), ma3_save_show (nur Ablehnung), ma3_object fuer Timecode/Timer/World/Filter/MAtricks/Layout/View." },
+		text = "Alle Aktionen in einer Show-Kopie getestet (siehe docs/test-report.md). Nicht echt getestet: ma3_patch delete (kein Tool zum Neuanlegen von Fixtures) und ma3_save_show (nicht gespeichert). Store View ist gesperrt, weil grandMA3 dabei einen Dialog oeffnet." },
 	{ id = "oops", title = "Oops nicht als Tool",
 		text = "Oops/Undo per Lua-Cmd() hatte im Test keine sichtbare Wirkung, und welche Aktion rueckgaengig gemacht wuerde, ist nicht lesbar. Deshalb kein eigenes Tool; ma3_command 'Oops' bleibt moeglich." },
 	{ id = "na", title = "Fachlich nicht vorgesehen",
