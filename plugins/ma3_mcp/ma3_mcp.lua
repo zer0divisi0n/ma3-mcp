@@ -93,7 +93,14 @@ local function isArray(t)
 	return count == n
 end
 
+-- MA liefert manche Texte nicht als UTF-8 (z. B. Grad-Zeichen als Latin-1); dann Bytes >= 0x80 als Latin-1 umwandeln
+local function toUtf8(s)
+	if utf8.len(s) then return s end
+	return (s:gsub("[\128-\255]", function(c) return utf8.char(c:byte()) end))
+end
+
 local function encodeString(s)
+	s = toUtf8(s)
 	return '"' .. s:gsub('[%c"\\]', function(c)
 		if c == '"' then return '\\"'
 		elseif c == "\\" then return "\\\\"
@@ -1318,7 +1325,7 @@ registerTool({
 local NOISE_PROPS = { MEMORYFOOTPRINT = true, INDEX = true, STRUCTURELOCKED = true, IGNORENETWORK = true,
 	COUNT = true, ACTION = true, GUID = true, DEPENDENCYEXPORT = true, PRIMARYASSIGNMENTCHANGED = true,
 	TOTALPRIMARYASSIGNMENTCHANGED = true, OWNED = true, DEPENDENCIES = true, MEMORYTYPE = true,
-	PREVIEWCOPY = true, DIVEINTO = true, USERRIGHTS = false }
+	PREVIEWCOPY = true, DIVEINTO = true, REFERENCES = true }
 
 -- Lua-Tabelle (z. B. von GetPresetData) begrenzt in JSON-faehige Form bringen
 local function tableToJson(v, depth, budget)
@@ -1387,7 +1394,10 @@ local function allProps(h, opts)
 					local s = tostring(v)
 					if s ~= "" and not s:find("^function:") and not s:find("^PropertyInvokeMeta")
 						and not (opts.skipCueTiming and s == "CueTiming" and pn:find("^PRESET%d+")) then
-						out[pn] = tonumber(s) or s
+						local v2 = s
+						if not (pn:find("PATCH") or pn:find("ADDR")) then v2 = tonumber(s) or s end
+						-- compact: Standardwerte weglassen (None, false, 0)
+						if not (opts.compact and (v2 == "None" or v2 == "false" or v2 == 0)) then out[pn] = v2 end
 					end
 				end
 			end
@@ -1481,9 +1491,30 @@ end
 
 -- DMX-Kanaele eines Fixtures aus seinem DMX-Mode, mit aktuellem Ausgangswert
 -- DMXChannel: COARSE/FINE/ULTRA = Offset (1-basiert) ab Startadresse, DMXBREAK, DEFAULTCHANNELFUNCTION
+-- Mode-Objekt eines Fixtures: Get("Mode") liefert in 2.5 nur Text wie "5 Mode 3 - 16 Bit" (Nummer = Position in
+-- DMXModes), FixtureType liefert "FixtureType 7" bzw. ueber val() den Namen
+local function fixtureMode(f)
+	local m = hGet(f, "Mode")
+	if type(m) == "userdata" then return m end
+	local ft = hGet(f, "FixtureType")
+	if type(ft) ~= "userdata" then
+		local types = childByPath(try(ShowData), "LivePatch/FixtureTypes")
+		local no = tonumber(tostring(ft or ""):match("(%d+)%s*$"))
+		ft = no and childByNo(types, no) or childByName(types, val(f, "FixtureType"))
+	end
+	local modes = ft and childByName(ft, "DMXModes")
+	local idx = tonumber(tostring(m or ""):match("^(%d+)"))
+	if modes and idx then
+		local c = hPtr(modes, idx)
+		if c then return c end
+		return childByNo(modes, idx)
+	end
+	return nil
+end
+
 local function fixtureChannels(f, withValues)
-	local mode = hGet(f, "Mode")
-	if type(mode) ~= "userdata" then return nil, "Mode nicht lesbar" end
+	local mode = fixtureMode(f)
+	if not mode then return nil, "Mode nicht lesbar" end
 	local chans = childByName(mode, "DMXChannels")
 	if not chans then return arr(), nil end
 	local patch = val(f, "Patch")
@@ -1575,7 +1606,12 @@ registerTool({
 				if v ~= 0 or not onlyNz then values[tostring(a)] = v end
 			end
 		end
+		local hint = nil
+		if tbl == nil and nonzero == 0 and next(values) == nil then
+			hint = "Keine Werte lesbar: Das Universum ist nicht zur Ausgabe freigegeben (Granted=No, z. B. onPC ohne Ausgabe-Hardware/Node)."
+		end
 		return obj({
+			hint = hint,
 			universe = u, from = from, to = to, unit = args.percent and "percent" or "dmx",
 			granted = info and val(info, "Granted") or nil, used_channels = info and tonumber(val(info, "Used")) or nil,
 			source = source, nonzero = nonzero, values = values,
@@ -1816,6 +1852,7 @@ registerTool({
 			item = obj({ type = arr({ "integer", "string" }), description = "Nummer oder Name des Eintrags" }),
 			depth = obj({ type = "integer", minimum = 0, maximum = 4, default = 2, description = "Tiefe des Unterbaums" }),
 			max_nodes = obj({ type = "integer", minimum = 10, maximum = 2000, default = 300, description = "Obergrenze Knoten/Werte" }),
+			raw = obj({ type = "boolean", default = false, description = "Preset/Group: zusaetzlich die Rohdaten von GetPresetData/SelectionData" }),
 		}),
 		required = arr({ "pool", "item" }),
 		additionalProperties = false,
@@ -1836,13 +1873,74 @@ registerTool({
 		local result = obj({ pool = label, no = hNo(h), name = hName(h) and tostring(hName(h)) or nil, class = cls,
 			addr = hAddr(h), properties = allProps(h) })
 		if cls == "Preset" then
-			local data = try(GetPresetData, h, false, false)
-			if data == nil then data = try(GetPresetData, h) end
-			result.preset_data = data ~= nil and tableToJson(data, 6, { n = 0, max = maxNodes }) or nil
-			if data == nil then result.preset_data_error = "GetPresetData lieferte nichts" end
+			-- GetPresetData(h, nur_phaser, by_fixtures): Schluessel = UI-Channel-Index, [1].absolute = Wert (Step 1),
+			-- weitere numerische Schluessel = Phaser-Steps; by_fixtures gruppiert nach Fixture-ID
+			local data = try(GetPresetData, h, false, true)
+			if data == nil then result.preset_data_error = "GetPresetData lieferte nichts" else
+				local values, n = arr(), 0
+				-- by_fixtures: Schluessel = Fixture-Name (z. B. "Fixture 101", "Generic 1") -> Eintraege mit ui_channel_index
+				local fixtureOf = {}
+				if type(data.by_fixtures) == "table" then
+					for fx, tbl in pairs(data.by_fixtures) do
+						if type(tbl) == "table" then
+							for k, e in pairs(tbl) do
+								if type(e) == "table" and e.ui_channel_index then fixtureOf[e.ui_channel_index] = tostring(fx)
+								elseif type(k) == "number" then fixtureOf[k] = tostring(fx) end
+							end
+						end
+					end
+				end
+				for idx, e in pairs(data) do
+					if type(idx) == "number" and type(e) == "table" then
+						n = n + 1
+						if #values < maxNodes then
+							local ui = e.ui_channel_index or idx
+							local attr = try(GetAttributeByUIChannel, ui)
+							local steps = 0
+							for k in pairs(e) do if type(k) == "number" then steps = steps + 1 end end
+							local first = type(e[1]) == "table" and e[1] or {}
+							values[#values + 1] = obj({ fixture = fixtureOf[ui], ui_channel = ui,
+								attribute = attr and hName(attr) and tostring(hName(attr)) or nil,
+								value = first.absolute, relative = first.relative, steps = steps > 1 and steps or nil })
+						end
+					end
+				end
+				table.sort(values, function(a, b) return (a.ui_channel or 0) < (b.ui_channel or 0) end)
+				result.values = values
+				result.value_count = n
+				result.truncated = n > #values or nil
+				if args.raw then result.preset_data = tableToJson(data, 6, { n = 0, max = maxNodes }) end
+			end
 		elseif cls == "Group" then
+			-- SelectionData: Liste { sf_index = Patch-Index, grid = {x,y,z} }; Patch-Index -> Fixture per GetSubfixture
 			local sd = hGet(h, "SelectionData")
-			result.selection_data = type(sd) == "table" and tableToJson(sd, 5, { n = 0, max = maxNodes }) or nil
+			if type(sd) == "table" then
+				local fx = arr()
+				for i, e in ipairs(sd) do
+					if i > maxNodes then result.truncated = true break end
+					if type(e) == "table" then
+						local f = e.sf_index and try(GetSubfixture, e.sf_index)
+						local g = type(e.grid) == "table" and e.grid or {}
+						local entry = obj({ fid = f and idOrNil(val(f, "FID")) or nil, cid = f and idOrNil(val(f, "CID")) or nil,
+							name = f and hName(f) and tostring(hName(f)) or nil, x = g.x, y = g.y, z = g.z })
+						if f and entry.fid == nil and entry.cid == nil then
+							-- Sub-Fixture (z. B. Pixel-Zelle): ID des uebergeordneten Fixtures angeben
+							local par = try(function() return f:Parent() end)
+							while par and hClass(par) == "Fixture" and idOrNil(val(par, "FID")) == nil and idOrNil(val(par, "CID")) == nil do
+								par = try(function() return par:Parent() end)
+							end
+							if par and hClass(par) == "Fixture" then
+								entry.parent_fid = idOrNil(val(par, "FID"))
+								entry.parent_cid = idOrNil(val(par, "CID"))
+							end
+						end
+						fx[#fx + 1] = entry
+					end
+				end
+				result.fixture_count = #sd
+				result.fixtures = fx
+				if args.raw then result.selection_data = tableToJson(sd, 5, { n = 0, max = maxNodes }) end
+			end
 		elseif cls == "Macro" then
 			local lines = arr()
 			for i = 1, hCount(h) do
@@ -1854,7 +1952,7 @@ registerTool({
 				end
 			end
 			result.lines = lines
-		elseif cls == "Plugin" then
+		elseif cls == "Plugin" or cls == "UserPlugin" then
 			local comps = arr()
 			for i = 1, hCount(h) do
 				local c = hPtr(h, i)
@@ -1883,6 +1981,7 @@ registerTool({
 		properties = obj({
 			sequence = obj({ type = arr({ "integer", "string" }), description = "Sequenz-Nummer oder -Name" }),
 			cue = obj({ type = "number", description = "Cue-Nummer, z. B. 1 oder 2.5" }),
+			full = obj({ type = "boolean", default = false, description = "Alle Eigenschaften, auch Standardwerte (None/false/0)" }),
 		}),
 		required = arr({ "sequence", "cue" }),
 		additionalProperties = false,
@@ -1910,15 +2009,15 @@ registerTool({
 					if r then
 						if #recipes >= 100 then break end
 						recipes[#recipes + 1] = obj({ class = hClass(r), name = hName(r) and tostring(hName(r)) or nil,
-							properties = allProps(r) })
+							properties = allProps(r, { compact = not args.full }) })
 					end
 				end
 				parts[#parts + 1] = obj({ name = hName(p) and tostring(hName(p)) or nil,
-					properties = allProps(p, { skipCueTiming = true }), recipes = recipes })
+					properties = allProps(p, { skipCueTiming = true, compact = not args.full }), recipes = recipes })
 			end
 		end
 		return obj({ sequence = brief(seq), number = cueNumber(cue), name = hName(cue) and tostring(hName(cue)) or nil,
-			addr = hAddr(cue), properties = allProps(cue), parts = parts })
+			addr = hAddr(cue), properties = allProps(cue, { compact = not args.full }), parts = parts })
 	end,
 })
 
@@ -1969,7 +2068,7 @@ registerTool({
 		if not e then return nil, "Executor " .. args.exec .. " ist auf Page " .. tostring(hNo(page)) .. " nicht belegt." end
 		local o = hGet(e, "Object")
 		local result = obj({ page = brief(page), no = hNo(e), name = hName(e) and tostring(hName(e)) or nil,
-			properties = allProps(e) })
+			properties = allProps(e, { compact = true }) })
 		if type(o) == "userdata" then
 			result.object = brief(o)
 			result.active = hActive(o)
@@ -2080,7 +2179,7 @@ registerTool({
 			local net = childByName(root, "MAnetSocket")
 			if not net then return nil, "MAnetSocket nicht gefunden." end
 			local sessions = childByName(net, "Sessions")
-			return obj({ properties = allProps(net),
+			return obj({ properties = allProps(net, { compact = true }),
 				sessions = sessions and compactTree(sessions, 2, { n = 0, max = 200 }).children or nil })
 		elseif section == "timecode_slots" then
 			local th = childByName(root, "TimecodeSlots")
@@ -2088,7 +2187,7 @@ registerTool({
 			for i = 1, hCount(th) do
 				local t = hPtr(th, i)
 				if t then
-					local p = allProps(t)
+					local p = allProps(t, { compact = true })
 					p.no = hNo(t, i)
 					list[#list + 1] = p
 				end
