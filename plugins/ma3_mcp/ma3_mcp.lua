@@ -3152,7 +3152,7 @@ local NOTES = {
 	{ id = "generic", title = "Nur generisch ueber ma3_command",
 		text = "Die Operation geht ueber die Befehlszeile (ma3_command), mit Rechtepruefung und confirm-Schutz. grandMA3 meldet dabei nur OK oder einen Fehler zurueck; ein eigenes Tool mit strukturiertem Ergebnis gibt es dafuer noch nicht." },
 	{ id = "untested_write", title = "Teststand der Schreib-Tools",
-		text = "Alle Aktionen in einer Show-Kopie getestet (siehe docs/test-report.md). ma3_save_show nur auf Ablehnung getestet (Show nicht gespeichert). Store View ist gesperrt, weil grandMA3 dabei einen Dialog oeffnet." },
+		text = "Alle Aktionen in einer Show-Kopie getestet (siehe docs/test-report.md). ma3_save_show: Ablehnung ohne Rechte/confirm getestet; Speichern unter aktuellem Namen vom Nutzer ueber die Uebersichtsseite ausgeloest (Datei aktualisiert). Speichern unter neuem Namen noch ungeprueft. Store View ist gesperrt, weil grandMA3 dabei einen Dialog oeffnet." },
 	{ id = "patch_add_delete", title = "Fixtures anlegen/loeschen nur im Patch-Menue",
 		text = "Test 2.5.0.3: AddFixtures ausserhalb des Patch-Menues legt Fixtures ohne Typ/Mode an; 'Delete Fixture n' und Object:Delete entfernen sie nicht. Anlegen und Loeschen deshalb im Patch-Menue; ma3_patch aendert Adresse, Unpatch und Namen." },
 	{ id = "oops", title = "Oops nicht als Tool",

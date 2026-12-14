@@ -42,6 +42,9 @@ Rechte: zuerst User „MCP“ = Playback (alle Tools darüber korrekt abgelehnt)
 | | ungültige Adresse, unbekannte FID | ja | abgelehnt |
 | | add (AddFixtures) / delete | ja, verworfen | AddFixtures außerhalb des Patch-Menüs legte Test-Fixtures 9990/9991 **ohne Typ und Mode** an; `Delete Fixture n` („OK“ bzw. „Object not found“) und `Object:Delete` entfernten sie nicht → beide Aktionen wieder entfernt, Anlegen/Löschen nur im Patch-Menü |
 | ma3_save_show | ohne confirm | ja | abgelehnt |
+| | ohne User „MCP“ (View) | ja | abgelehnt („braucht Admin“) |
+| | Speichern (ohne name) | ja, vom Nutzer über die Übersichtsseite | `MCP-Test.show` am 14.12. 01:34 UTC aktualisiert, `unsaved_changes` danach false; Original-Shows unverändert (Zeitstempel Oktober) |
+| | Speichern unter neuem Namen (`name`) | nein | keine `MCP-SaveTest.show` vorhanden; mein Testlauf wartete auf Freigabe in Claude Code. Ohne lesbaren Showordner lehnt das Tool ab |
 | | echt speichern | nein | Vorgabe „nie speichern“ |
 
 ## Gefundene und behobene Fehler
