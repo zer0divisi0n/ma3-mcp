@@ -3632,6 +3632,8 @@ end
 -- Token pruefen; im lokalen Modus immer erlaubt
 local function netAuthorized(req)
 	if not NET.mode then return true end
+	-- Anfragen von diesem Rechner (Loopback) brauchen kein Token: lokal laeuft der Server auch ohne Token
+	if req.peer and isLoopback(req.peer) then return true end
 	local h = req.headers["authorization"] or ""
 	local tok = h:match("^[Bb]earer%s+(%S+)%s*$")
 	return tok ~= nil and sameSecret(tok, NET.token or "")
@@ -3764,6 +3766,7 @@ input[type=text],input[type=number],select,textarea{width:100%;padding:7px 8px;b
 button{margin-top:12px;padding:8px 16px;border:0;border-radius:6px;background:var(--accent);color:#fff;font-weight:600;cursor:pointer}
 .rights{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:8px;padding:12px 16px;margin:0 0 20px}
 .rights b{font-size:18px}
+.qrs{display:flex;gap:24px;flex-wrap:wrap;margin:12px 0}.qrs figure{margin:0;text-align:center}.qrs figcaption{font-size:12px;color:var(--muted)}
 h3{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:16px 0 4px}
 </style></head><body><main>
 <h1 id="title"></h1><div class="muted" id="sub"></div><div class="meta" id="meta"></div>
@@ -3789,6 +3792,68 @@ const meta = document.getElementById('meta');
   if (m.hint) r.append($('div', { class: 'muted' }, m.hint));
   r.append($('div', { class: 'muted' }, 'Stufen: View < Playback < Presets < Program < Setup < Admin. Die Stufe wird bei jedem Aufruf neu gelesen.'));
 }
+// Kleiner QR-Encoder (Byte-Modus, Fehlerkorrektur M, Version 1-10), eigene Umsetzung nach ISO/IEC 18004.
+function qrMatrix(text) {
+  const data = Array.from(new TextEncoder().encode(text));
+  const ECC = [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26], BLK = [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5];
+  const rawMods = v => { let r = (16 * v + 128) * v + 64; if (v >= 2) { const n = Math.floor(v / 7) + 2; r -= (25 * n - 10) * n - 55; if (v >= 7) r -= 36; } return r; };
+  let ver = 1;
+  for (; ver <= 10; ver++) { const cap = Math.floor(rawMods(ver) / 8) - ECC[ver] * BLK[ver]; if (4 + (ver < 10 ? 8 : 16) + data.length * 8 <= cap * 8) break; }
+  if (ver > 10) throw new Error('Text zu lang fuer QR');
+  const size = ver * 4 + 17, raw = Math.floor(rawMods(ver) / 8), eccLen = ECC[ver], nb = BLK[ver], dataCap = raw - eccLen * nb;
+  // Bitstrom
+  const bits = []; const put = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >>> i) & 1); };
+  put(4, 4); put(data.length, ver < 10 ? 8 : 16); data.forEach(b => put(b, 8));
+  put(0, Math.min(4, dataCap * 8 - bits.length)); while (bits.length % 8) bits.push(0);
+  const cw = []; for (let i = 0; i < bits.length; i += 8) cw.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+  for (let p = 0xEC; cw.length < dataCap; p ^= 0xEC ^ 0x11) cw.push(p);
+  // Reed-Solomon GF(256), Polynom 0x11D
+  const mul = (x, y) => { let z = 0; for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; } return z; };
+  const div = []; for (let i = 0; i < eccLen - 1; i++) div.push(0); div.push(1);
+  let root = 1; for (let i = 0; i < eccLen; i++) { for (let j = 0; j < div.length; j++) { div[j] = mul(div[j], root); if (j + 1 < div.length) div[j] ^= div[j + 1]; } root = mul(root, 2); }
+  const rem = d => { const r = div.map(() => 0); for (const b of d) { const f = b ^ r.shift(); r.push(0); div.forEach((c, i) => r[i] ^= mul(c, f)); } return r; };
+  const nShort = nb - raw % nb, shortLen = Math.floor(raw / nb), blocks = [];
+  for (let i = 0, k = 0; i < nb; i++) { const d = cw.slice(k, k + shortLen - eccLen + (i < nShort ? 0 : 1)); k += d.length; const e = rem(d); if (i < nShort) d.push(0); blocks.push(d.concat(e)); }
+  const all = []; for (let i = 0; i < blocks[0].length; i++) blocks.forEach((b, j) => { if (i !== shortLen - eccLen || j >= nShort) all.push(b[i]); });
+  // Matrix
+  const M = [], F = []; for (let y = 0; y < size; y++) { M.push(new Array(size).fill(false)); F.push(new Array(size).fill(false)); }
+  const set = (x, y, d) => { M[y][x] = d; F[y][x] = true; };
+  for (let i = 0; i < size; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+  for (const [cx, cy] of [[3, 3], [size - 4, 3], [3, size - 4]])
+    for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) { const x = cx + dx, y = cy + dy, dd = Math.max(Math.abs(dx), Math.abs(dy)); if (x >= 0 && x < size && y >= 0 && y < size) set(x, y, dd !== 2 && dd !== 4); }
+  if (ver > 1) {
+    const n = Math.floor(ver / 7) + 2, step = Math.ceil((ver * 4 + 4) / (n * 2 - 2)) * 2, pos = [6];
+    for (let p = size - 7; pos.length < n; p -= step) pos.splice(1, 0, p);
+    pos.forEach((a, i) => pos.forEach((b, j) => { if ((i === 0 && j === 0) || (i === 0 && j === n - 1) || (i === n - 1 && j === 0)) return;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) set(a + dx, b + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1); }));
+  }
+  const format = mask => { const d = (0 << 3) | mask; let r = d; for (let i = 0; i < 10; i++) r = (r << 1) ^ ((r >>> 9) * 0x537); const b = ((d << 10) | r) ^ 0x5412, g = i => ((b >>> i) & 1) === 1;
+    for (let i = 0; i <= 5; i++) set(8, i, g(i)); set(8, 7, g(6)); set(8, 8, g(7)); set(7, 8, g(8)); for (let i = 9; i < 15; i++) set(14 - i, 8, g(i));
+    for (let i = 0; i < 8; i++) set(size - 1 - i, 8, g(i)); for (let i = 8; i < 15; i++) set(8, size - 15 + i, g(i)); set(8, size - 8, true); };
+  format(0);
+  if (ver >= 7) { let r = ver; for (let i = 0; i < 12; i++) r = (r << 1) ^ ((r >>> 11) * 0x1F25); const b = (ver << 12) | r;
+    for (let i = 0; i < 18; i++) { const d = ((b >>> i) & 1) === 1, a = size - 11 + i % 3, c = Math.floor(i / 3); set(a, c, d); set(c, a, d); } }
+  for (let right = size - 1, i = 0; right >= 1; right -= 2) { if (right === 6) right = 5;
+    for (let v = 0; v < size; v++) for (let j = 0; j < 2; j++) { const x = right - j, up = ((right + 1) & 2) === 0, y = up ? size - 1 - v : v;
+      if (!F[y][x] && i < all.length * 8) { M[y][x] = ((all[i >>> 3] >>> (7 - (i & 7))) & 1) === 1; i++; } } }
+  const MASKS = [(x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, (x) => x % 3 === 0, (x, y) => (x + y) % 3 === 0,
+    (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0, (x, y) => x * y % 2 + x * y % 3 === 0,
+    (x, y) => (x * y % 2 + x * y % 3) % 2 === 0, (x, y) => ((x + y) % 2 + x * y % 3) % 2 === 0];
+  const applyMask = m => { for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (!F[y][x] && MASKS[m](x, y)) M[y][x] = !M[y][x]; };
+  const penalty = () => { let p = 0;
+    for (let y = 0; y < size; y++) for (const line of [M[y], M.map(r => r[y])]) { let run = 1; for (let x = 1; x <= size; x++) { if (x < size && line[x] === line[x - 1]) run++; else { if (run >= 5) p += run - 2; run = 1; } } }
+    for (let y = 0; y < size - 1; y++) for (let x = 0; x < size - 1; x++) { const c = M[y][x]; if (c === M[y][x + 1] && c === M[y + 1][x] && c === M[y + 1][x + 1]) p += 3; }
+    let dark = 0; M.forEach(r => r.forEach(c => dark += c)); p += Math.floor(Math.abs(dark * 20 - size * size * 10) / (size * size)) * 10; return p; };
+  let best = 0, bestP = Infinity;
+  for (let m = 0; m < 8; m++) { applyMask(m); format(m); const p = penalty(); if (p < bestP) { bestP = p; best = m; } applyMask(m); }
+  applyMask(best); format(best);
+  return M;
+}
+function qrSvg(text, px) {
+  const M = qrMatrix(text), n = M.length, q = 4, s = n + 2 * q; let d = '';
+  M.forEach((r, y) => r.forEach((c, x) => { if (c) d += 'M' + (x + q) + ' ' + (y + q) + 'h1v1h-1z'; }));
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + s + ' ' + s + '" width="' + (px || 200) + '" height="' + (px || 200) + '" shape-rendering="crispEdges"><rect width="' + s + '" height="' + s + '" fill="#fff"/><path d="' + d + '" fill="#000"/></svg>';
+}
 if (D.net) {
   const n = document.getElementById('net'), N = D.net; n.hidden = false;
   const copyBtn = (txt) => { const b = $('button', { type: 'button' }, 'Kopieren'); b.style.margin = '0 0 0 8px'; b.style.padding = '2px 10px';
@@ -3803,9 +3868,14 @@ if (D.net) {
     const sb = $('button', { type: 'button' }, 'Anzeigen'); sb.style.margin = '0 0 0 8px'; sb.style.padding = '2px 10px';
     sb.onclick = () => { shown = !shown; tk.textContent = shown ? N.token : '••••••••••••'; sb.textContent = shown ? 'Verbergen' : 'Anzeigen'; };
     n.append($('div', {}, 'Token: ', tk, sb, copyBtn(N.token)));
+    { const qr = $('div', { class: 'qrs' });
+      const add = (label, txt) => { const f = $('figure'); f.innerHTML = qrSvg(txt, 220); f.append($('figcaption', {}, label)); qr.append(f); };
+      try { add('Token (zum Scannen und Kopieren)', N.token); if (N.claude) add('Claude-Code-Befehl', N.claude); }
+      catch (e) { qr.append($('div', { class: 'muted' }, 'QR nicht erzeugbar: ' + e.message)); }
+      n.append(qr); }
     if (N.claude) n.append($('label', {}, 'Claude Code'), $('pre', {}, N.claude), copyBtn(N.claude));
     if (N.bridge) n.append($('label', {}, 'Bridge (stdio)'), $('pre', {}, N.bridge), copyBtn(N.bridge));
-    n.append($('div', { class: 'muted' }, 'Neues Token: Plugin "MA3 MCP" "newtoken". In grandMA3 anzeigen: Plugin "MA3 MCP" "token".'));
+    n.append($('div', { class: 'muted' }, 'Von diesem Rechner (127.0.0.1) braucht es kein Token, von anderen Geraeten schon. Neues Token: Plugin "MA3 MCP" "newtoken". In grandMA3 anzeigen: Plugin "MA3 MCP" "token".'));
   }
 }
 let rid = 1;
@@ -3860,8 +3930,8 @@ window.addEventListener('hashchange', openHash); openHash();
 
 local function overviewHtml(snapshot, peer)
 	local net
-	-- "dieser Rechner": Loopback oder die eigene Bind-Adresse (TCP-Absender lassen sich nicht faelschen)
-	if not snapshot and peer and (isLoopback(peer) or (NET.mode and peer == NET.bind)) then
+	-- nur fuer Loopback (bei Bind auf eine LAN-Adresse lauscht zusaetzlich 127.0.0.1, siehe Main)
+	if not snapshot and peer and isLoopback(peer) then
 		local port = NET.port or PORT
 		local addrs = NET.mode and netAddresses(NET.bind) or {}
 		net = obj({ mode = NET.mode and true or false, bind = NET.bind or HOST, port = port, allow = NET.allow,
@@ -4038,8 +4108,14 @@ end
 -- ================================================================ Server-Schleife
 
 local server = nil
+local server2 = nil   -- zusaetzlicher Loopback-Socket, wenn auf eine einzelne LAN-Adresse gebunden
 
 local function closeServer()
+	if server2 then
+		pcall(function() server2:close() end)
+		if MA3_MCP_SOCKET2 == server2 then MA3_MCP_SOCKET2 = nil end
+		server2 = nil
+	end
 	if server then
 		pcall(function() server:close() end)
 		if MA3_MCP_SOCKET == server then MA3_MCP_SOCKET = nil end
@@ -4080,6 +4156,7 @@ local function Main(displayHandle, argument)
 		log("Stopp angefordert")
 		return
 	end
+	if MA3_MCP_SOCKET2 then pcall(function() MA3_MCP_SOCKET2:close() end); MA3_MCP_SOCKET2 = nil end
 	if MA3_MCP_SOCKET then
 		pcall(function() MA3_MCP_SOCKET:close() end)
 		MA3_MCP_SOCKET = nil
@@ -4147,6 +4224,17 @@ local function Main(displayHandle, argument)
 	server = srv
 	MA3_MCP_SOCKET = srv
 	server:settimeout(0)
+	if NET.mode and bind ~= "0.0.0.0" then
+		local okB2, srv2 = pcall(socket.bind, "127.0.0.1", port)
+		if okB2 and srv2 then
+			server2 = srv2
+			MA3_MCP_SOCKET2 = srv2
+			server2:settimeout(0)
+			log("Zusaetzlich lokal erreichbar: http://127.0.0.1:%d/ (ohne Token)", port)
+		else
+			log("Loopback 127.0.0.1:%d nicht verfuegbar: %s", port, tostring(srv2))
+		end
+	end
 	MA3_MCP_RUNNING = true
 	stopRequested = false
 	pendingMain = nil
@@ -4165,6 +4253,7 @@ local function Main(displayHandle, argument)
 	local okLoop, loopErr = pcall(function()
 		while MA3_MCP_RUNNING and not stopRequested do
 			local client = server:accept()
+			if not client and server2 then client = server2:accept() end
 			if client then
 				served = served + 1
 				local okReq, req, rerr, rstatus = pcall(readRequest, client)
