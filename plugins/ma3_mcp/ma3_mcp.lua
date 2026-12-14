@@ -3926,17 +3926,26 @@ local server = nil
 local function closeServer()
 	if server then
 		pcall(function() server:close() end)
+		if MA3_MCP_SOCKET == server then MA3_MCP_SOCKET = nil end
 		server = nil
 		log("Server-Socket geschlossen")
 	end
 end
 
 local function Main(displayHandle, argument)
-	if MA3_MCP_RUNNING then
+	-- laeuft schon? Nur stoppen, wenn die Schleife wirklich lebt (Herzschlag < 3 s). Nach einem Show-Wechsel kann
+	-- die alte Schleife tot sein, waehrend MA3_MCP_RUNNING noch true ist und der alte Socket den Port haelt.
+	if MA3_MCP_RUNNING and MA3_MCP_HEARTBEAT and (os.time() - MA3_MCP_HEARTBEAT) <= 3 then
 		MA3_MCP_RUNNING = false
 		log("Stopp angefordert")
 		return
 	end
+	if MA3_MCP_SOCKET then
+		pcall(function() MA3_MCP_SOCKET:close() end)
+		MA3_MCP_SOCKET = nil
+		log("Alten Server-Socket geschlossen (vorheriger Lauf wurde nicht sauber beendet)")
+	end
+	MA3_MCP_RUNNING = false
 
 	-- importierter Code: zuerst die aktuelle Datei aus dem Plugin-Ordner starten (siehe Hot-Reload)
 	if not loadedFromFile then
@@ -4004,6 +4013,7 @@ local function Main(displayHandle, argument)
 		return
 	end
 	server = srv
+	MA3_MCP_SOCKET = srv
 	server:settimeout(0)
 	MA3_MCP_RUNNING = true
 	stopRequested = false
@@ -4036,6 +4046,7 @@ local function Main(displayHandle, argument)
 				end
 				pcall(function() client:close() end)
 			end
+			MA3_MCP_HEARTBEAT = os.time()
 			coroutine.yield(0.01)   -- Zeit an MA3 zurueckgeben (siehe Kopfkommentar)
 		end
 	end)
