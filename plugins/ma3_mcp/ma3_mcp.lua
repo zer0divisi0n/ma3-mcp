@@ -2966,6 +2966,9 @@ registerTool({
 		end
 		if args.unassign then needConfirm = "entfernt die Zuweisung" end
 		local cmd = "Assign " .. (args.unassign and "Off " or "") .. o.addr .. " At " .. dest
+		-- Executor leeren: "Assign Off <Objekt> At Page p.e" meldet OK, wirkt aber nicht (Test 2.5.0.3);
+		-- "Delete Page p.e" entfernt nur die Zuweisung, das Objekt bleibt
+		if args.unassign and args.exec then cmd = "Delete " .. dest .. " /NoConfirmation" end
 		local info, xerr, data = WR.exec(rights, cmd, { minLevel = PROGRAM, action = "assign", confirm = args.confirm, needConfirm = needConfirm })
 		if not info then return nil, xerr, data end
 		info.before = before
@@ -3026,20 +3029,8 @@ registerTool({
 	end,
 })
 
--- ---------------------------------------------------------------- ma3_oops
-registerTool({
-	name = "ma3_oops",
-	title = "Rueckgaengig (Oops)",
-	description = "Macht die letzte Aktion rueckgaengig (Oops/Undo), wie die Oops-Taste. Welche Aktion das ist, laesst sich "
-		.. "ueber die Lua-API nicht lesen; daher mit Bedacht einsetzen.",
-	inputSchema = writeSchema({}),
-	annotations = obj({ readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = false }),
-	minLevel = PROGRAM,
-	covers = { { "Programmer", "U" } },
-	handler = function(args, rights)
-		return WR.exec(rights, "Oops", { minLevel = PROGRAM, action = "oops", confirm = args.confirm })
-	end,
-})
+-- ma3_oops bewusst entfernt: "Oops" per Cmd() hatte im Test (2.5.0.3) keine sichtbare Wirkung, und welche
+-- Aktion rueckgaengig gemacht wird, laesst sich ueber die Lua-API nicht lesen -> unvorhersehbar.
 
 -- ---------------------------------------------------------------- ma3_save_show
 registerTool({
@@ -3117,8 +3108,10 @@ local OP_TEXT = { C = "Create", R = "Read", U = "Update", D = "Delete" }
 local NOTES = {
 	{ id = "generic", title = "Nur generisch ueber ma3_command",
 		text = "Die Operation geht ueber die Befehlszeile (ma3_command), mit Rechtepruefung und confirm-Schutz. grandMA3 meldet dabei nur OK oder einen Fehler zurueck; ein eigenes Tool mit strukturiertem Ergebnis gibt es dafuer noch nicht." },
-	{ id = "untested_write", title = "Teilweise noch nicht echt getestet",
-		text = "Echt getestet (Show-Kopie): ma3_playback, ma3_fader, ma3_programmer_set, ma3_clear, ma3_cue (store/update/label/delete/timing/trigger), ma3_set_property, ma3_object store/label/delete (Sequence, Group, Preset). Noch offen: ma3_object copy/move, ma3_macro, ma3_assign, ma3_oops, ma3_patch, ma3_object fuer Page/Appearance und die uebrigen Typen." },
+	{ id = "untested_write", title = "Teststand der Schreib-Tools",
+		text = "Echt getestet in einer Show-Kopie (2.5.0.3): ma3_playback, ma3_fader, ma3_programmer_set, ma3_clear, ma3_cue (alle Aktionen), ma3_set_property, ma3_object (store/label/delete/copy/move fuer Sequence, Group, Preset, Macro, Page, Appearance), ma3_macro, ma3_assign (Executor, Appearance, Executor leeren), ma3_patch label. Nicht echt getestet: ma3_patch address/unpatch/delete (nur Ablehnung), ma3_save_show (nur Ablehnung), ma3_object fuer Timecode/Timer/World/Filter/MAtricks/Layout/View." },
+	{ id = "oops", title = "Oops nicht als Tool",
+		text = "Oops/Undo per Lua-Cmd() hatte im Test keine sichtbare Wirkung, und welche Aktion rueckgaengig gemacht wuerde, ist nicht lesbar. Deshalb kein eigenes Tool; ma3_command 'Oops' bleibt moeglich." },
 	{ id = "na", title = "Fachlich nicht vorgesehen",
 		text = "Fuer diesen Bereich gibt es die Operation nicht, z. B. Playback-Zustand anlegen/loeschen, System-Info aendern oder eine Suche loeschen." },
 	{ id = "programmer_values", title = "Programmer-Werte nicht lesbar",

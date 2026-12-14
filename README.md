@@ -51,10 +51,9 @@ Schreib-Tools (ab 0.5.0). Sie bauen den Befehl aus geprüften Parametern (Zahlen
 | `ma3_macro` | Program | Makro mit Befehlszeilen anlegen/ersetzen (führt es nicht aus) |
 | `ma3_assign` | Program | Objekt auf Executor legen, Appearance zuweisen, Zuweisung entfernen |
 | `ma3_patch` | Setup | DMX-Adresse setzen/entfernen, Fixture umbenennen/löschen |
-| `ma3_oops` | Program | Letzte Aktion rückgängig |
 | `ma3_save_show` | Admin | Show unter ihrem Namen speichern (nur mit confirm) |
 
-Bewusst nicht als eigenes Tool: NewShow, LoadShow, Shutdown, Login, Lua – nur über `ma3_command` mit `confirm=true` und Admin.
+Bewusst nicht als eigenes Tool: NewShow, LoadShow, Shutdown, Login, Lua, Oops (per Lua ohne sichtbare Wirkung und unvorhersehbar) – nur über `ma3_command` mit `confirm=true` und Admin.
 
 Welche Bereiche lesbar sind und was die API nicht hergibt: [docs/analysis/read-inventory.md](docs/analysis/read-inventory.md).
 
