@@ -258,6 +258,11 @@ Die URL lässt sich mit `-url` oder der Umgebungsvariable `MA3_MCP_URL` setzen.
 | `docs/2.5/` | lokale Kopie des Handbuchs (nicht im Git) |
 | `tools/` | Hilfsskripte (Hot-Reload, Coverage-Snapshot, QR-Test) |
 
+## Branches
+
+- `dev`: Entwicklung (Standard-Branch, hierhin gehen Pushes und Pull Requests).
+- `main`: nur Releases. Ein Release ist ein Merge `dev` → `main` plus Tag `vX.Y.Z` und GitHub-Release mit den Paketen.
+
 ## Lizenz
 
 MIT, siehe [LICENSE](LICENSE). Keine Fremdbibliotheken: Das Plugin nutzt nur, was grandMA3 mitbringt (LuaSocket, `json.lua`), der QR-Encoder auf der Übersichtsseite ist eine eigene Umsetzung, die Bridge nutzt nur die Go-Standardbibliothek.
